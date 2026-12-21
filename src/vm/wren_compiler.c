@@ -222,6 +222,9 @@ typedef struct
 
   // If this local variable is being used as an upvalue.
   bool isUpvalue;
+
+  // Its entry in the function's FnDebug.locals, or -1 (for the debugger).
+  int debugIndex;
 } Local;
 
 typedef struct
@@ -569,6 +572,7 @@ static void initCompiler(Compiler* compiler, Parser* parser, Compiler* parent,
   
   compiler->locals[0].depth = -1;
   compiler->locals[0].isUpvalue = false;
+  compiler->locals[0].debugIndex = -1;
 
   if (parent == NULL)
   {
@@ -1378,6 +1382,37 @@ static void emitConstant(Compiler* compiler, Value value)
 
 // Create a new local variable with [name]. Assumes the current scope is local
 // and the name is unique.
+// Records that stack [slot] holds the variable [name] from the current bytecode offset on, for
+// the debugger. Its range ends in closeDebugLocal().
+static int openDebugLocal(Compiler* compiler, const char* name, int length, int slot)
+{
+  WrenVM* vm = compiler->parser->vm;
+  FnDebug* debug = compiler->fn->debug;
+  if (debug->numLocals == debug->capacityLocals)
+  {
+    int capacity = debug->capacityLocals == 0 ? 8 : debug->capacityLocals * 2;
+    debug->locals = (struct FnDebugLocal*)wrenReallocate(vm, debug->locals,
+        sizeof(struct FnDebugLocal) * debug->capacityLocals,
+        sizeof(struct FnDebugLocal) * capacity);
+    debug->capacityLocals = capacity;
+  }
+  struct FnDebugLocal* entry = &debug->locals[debug->numLocals];
+  entry->name = ALLOCATE_ARRAY(vm, char, length + 1);
+  memcpy(entry->name, name, length);
+  entry->name[length] = '\0';
+  entry->slot = slot;
+  entry->start = compiler->fn->code.count;
+  entry->end = -1;
+  return debug->numLocals++;
+}
+
+static void closeDebugLocal(Compiler* compiler, Local* local)
+{
+  if (local->debugIndex < 0) return;
+  compiler->fn->debug->locals[local->debugIndex].end = compiler->fn->code.count;
+  local->debugIndex = -1;
+}
+
 static int addLocal(Compiler* compiler, const char* name, int length)
 {
   Local* local = &compiler->locals[compiler->numLocals];
@@ -1385,6 +1420,7 @@ static int addLocal(Compiler* compiler, const char* name, int length)
   local->length = length;
   local->depth = compiler->scopeDepth;
   local->isUpvalue = false;
+  local->debugIndex = openDebugLocal(compiler, name, length, compiler->numLocals);
   return compiler->numLocals++;
 }
 
@@ -1521,6 +1557,11 @@ static int discardLocals(Compiler* compiler, int depth)
 // temporaries are still on the stack.
 static void popScope(Compiler* compiler)
 {
+  for (int i = compiler->numLocals - 1;
+       i >= 0 && compiler->locals[i].depth >= compiler->scopeDepth; i--)
+  {
+    closeDebugLocal(compiler, &compiler->locals[i]);
+  }
   int popped = discardLocals(compiler, compiler->scopeDepth);
   compiler->numLocals -= popped;
   compiler->numSlots -= popped;
@@ -1548,7 +1589,8 @@ static int resolveLocal(Compiler* compiler, const char* name, int length)
 // Adds an upvalue to [compiler]'s function with the given properties. Does not
 // add one if an upvalue for that variable is already in the list. Returns the
 // index of the upvalue.
-static int addUpvalue(Compiler* compiler, bool isLocal, int index)
+static int addUpvalue(Compiler* compiler, bool isLocal, int index,
+                      const char* name, int length)
 {
   // Look for an existing one.
   for (int i = 0; i < compiler->fn->numUpvalues; i++)
@@ -1560,6 +1602,19 @@ static int addUpvalue(Compiler* compiler, bool isLocal, int index)
   // If we got here, it's a new upvalue.
   compiler->upvalues[compiler->fn->numUpvalues].isLocal = isLocal;
   compiler->upvalues[compiler->fn->numUpvalues].index = index;
+
+  // Name it for the debugger
+  WrenVM* vm = compiler->parser->vm;
+  FnDebug* debug = compiler->fn->debug;
+  int count = compiler->fn->numUpvalues + 1;
+  debug->upvalueNames = (char**)wrenReallocate(vm, debug->upvalueNames,
+      sizeof(char*) * debug->numUpvalueNames, sizeof(char*) * count);
+  debug->numUpvalueNames = count;
+  char* copy = ALLOCATE_ARRAY(vm, char, length + 1);
+  memcpy(copy, name, length);
+  copy[length] = '\0';
+  debug->upvalueNames[count - 1] = copy;
+
   return compiler->fn->numUpvalues++;
 }
 
@@ -1591,7 +1646,7 @@ static int findUpvalue(Compiler* compiler, const char* name, int length)
     // scope.
     compiler->parent->locals[local].isUpvalue = true;
 
-    return addUpvalue(compiler, true, local);
+    return addUpvalue(compiler, true, local, name, length);
   }
 
   // See if it's an upvalue in the immediately enclosing function. In other
@@ -1603,7 +1658,7 @@ static int findUpvalue(Compiler* compiler, const char* name, int length)
   int upvalue = findUpvalue(compiler->parent, name, length);
   if (upvalue != -1)
   {
-    return addUpvalue(compiler, false, upvalue);
+    return addUpvalue(compiler, false, upvalue, name, length);
   }
 
   // If we got here, we walked all the way up the parent chain and couldn't
@@ -1671,6 +1726,12 @@ static ObjFn* endCompiler(Compiler* compiler,
   // Mark the end of the bytecode. Since it may contain multiple early returns,
   // we can't rely on CODE_RETURN to tell us we're at the end.
   emitOp(compiler, CODE_END);
+
+  // Variables still in scope at the end live to the end.
+  for (int i = 0; i < compiler->numLocals; i++)
+  {
+    closeDebugLocal(compiler, &compiler->locals[i]);
+  }
 
   wrenFunctionBindName(compiler->parser->vm, compiler->fn,
                        debugName, debugNameLength);
@@ -3622,6 +3683,18 @@ static void classDefinition(Compiler* compiler, bool isForeign)
   {
     compiler->fn->code.data[numFieldsInstruction] =
         (uint8_t)classInfo.fields.count;
+  }
+
+  // Tell the debugger what the fields are called.
+  WrenVM* debugVM = compiler->parser->vm;
+  if (debugVM->config.debugClassFn != NULL && !compiler->parser->hasError &&
+      compiler->parser->module->name != NULL)
+  {
+    const char* names[MAX_FIELDS];
+    int count = classInfo.fields.count < MAX_FIELDS ? classInfo.fields.count : MAX_FIELDS;
+    for (int i = 0; i < count; i++) names[i] = classInfo.fields.data[i]->value;
+    debugVM->config.debugClassFn(debugVM, compiler->parser->module->name->value,
+                                 className->value, count, names);
   }
   
   // Clear symbol tables for tracking field and method names.

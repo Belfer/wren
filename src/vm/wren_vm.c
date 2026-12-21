@@ -54,6 +54,9 @@ void wrenInitConfiguration(WrenConfiguration* config)
   config->minHeapSize = 1024 * 1024;
   config->heapGrowthPercent = 50;
   config->userData = NULL;
+  config->debugLineFn = NULL;
+  config->debugErrorFn = NULL;
+  config->debugClassFn = NULL;
 }
 
 WrenVM* wrenNewVM(WrenConfiguration* config)
@@ -153,6 +156,9 @@ void wrenCollectGarbage(WrenVM* vm)
 
   // The current fiber.
   wrenGrayObj(vm, (Obj*)vm->fiber);
+
+  // A fiber the debugger suspended.
+  wrenGrayObj(vm, (Obj*)vm->debugFiber);
 
   // The handles.
   for (WrenHandle* handle = vm->handles;
@@ -823,11 +829,69 @@ inline static bool checkArity(WrenVM* vm, Value value, int numArgs)
 
 // The main bytecode interpreter loop. This is where the magic happens. It is
 // also, as you can imagine, highly performance critical.
+// Debugger ---------------------------------------------------------------------
+
+// Called before each instruction while the line hook is on: asks the host whether to stop when
+// execution reaches a new line. [ip] is the instruction about to run.
+static bool debugLineHook(WrenVM* vm, ObjFiber* fiber, ObjFn* fn, uint8_t* ip)
+{
+  // Stubs made by wrenMakeCallHandle() and the core module have no lines worth stopping at
+  if (fn->module == NULL || fn->module->name == NULL) return false;
+  int offset = (int)(ip - fn->code.data);
+  if (offset < 0 || offset >= fn->debug->sourceLines.count) return false;
+
+  int line = fn->debug->sourceLines.data[offset];
+  int depth = fiber->numFrames;
+  if (fn == vm->debugFn && line == vm->debugLine && depth == vm->debugDepth) return false;
+  vm->debugFn = fn;
+  vm->debugLine = line;
+  vm->debugDepth = depth;
+
+  return vm->config.debugLineFn != NULL &&
+         vm->config.debugLineFn(vm, fn->module->name->value, line, depth);
+}
+
+// True if a "try" on the way up from [fiber] will catch its error.
+static bool debugErrorCaught(ObjFiber* fiber)
+{
+  for (ObjFiber* f = fiber; f != NULL; f = f->caller)
+  {
+    if (f->state == FIBER_TRY) return true;
+  }
+  return false;
+}
+
+static bool debugErrorHook(WrenVM* vm, ObjFiber* fiber)
+{
+  if (!vm->debugErrorHook || vm->config.debugErrorFn == NULL) return false;
+  if (debugErrorCaught(fiber)) return false;
+  const char* message = IS_STRING(fiber->error) ? AS_CSTRING(fiber->error) : "error";
+  return vm->config.debugErrorFn(vm, message);
+}
+
+void wrenDebugSetLineHook(WrenVM* vm, bool enabled)
+{
+  vm->debugLineHook = enabled;
+}
+
+void wrenDebugSetErrorHook(WrenVM* vm, bool enabled)
+{
+  vm->debugErrorHook = enabled;
+}
+
+bool wrenDebugIsSuspended(WrenVM* vm)
+{
+  return vm->debugFiber != NULL;
+}
+
 static WrenInterpretResult runInterpreter(WrenVM* vm, register ObjFiber* fiber)
 {
   // Remember the current fiber so we can find it if a GC happens.
   vm->fiber = fiber;
-  fiber->state = FIBER_ROOT;
+  // A suspended fiber keeps how it was started (it may be inside a "try")
+  bool resuming = vm->debugResuming;
+  vm->debugResuming = false;
+  if (!resuming) fiber->state = FIBER_ROOT;
 
   // Hoist these into local variables. They are accessed frequently in the loop
   // but assigned less frequently. Keeping them in locals and updating them when
@@ -868,6 +932,13 @@ static WrenInterpretResult runInterpreter(WrenVM* vm, register ObjFiber* fiber)
       do                                                                       \
       {                                                                        \
         STORE_FRAME();                                                         \
+        if (!vm->debugErrorPending && debugErrorHook(vm, fiber))               \
+        {                                                                      \
+          vm->debugErrorPending = true;                                        \
+          vm->debugFiber = fiber;                                              \
+          return WREN_RESULT_SUSPENDED;                                        \
+        }                                                                      \
+        vm->debugErrorPending = false;                                         \
         runtimeError(vm);                                                      \
         if (vm->fiber == NULL) return WREN_RESULT_RUNTIME_ERROR;               \
         fiber = vm->fiber;                                                     \
@@ -887,6 +958,18 @@ static WrenInterpretResult runInterpreter(WrenVM* vm, register ObjFiber* fiber)
     #define DEBUG_TRACE_INSTRUCTIONS() do { } while (false)
   #endif
 
+  // Stops before the instruction at [ip] if the host asks to (for the debugger).
+  #define DEBUG_LINE_HOOK()                                                    \
+      do                                                                       \
+      {                                                                        \
+        if (vm->debugLineHook && debugLineHook(vm, fiber, fn, ip))             \
+        {                                                                      \
+          STORE_FRAME();                                                       \
+          vm->debugFiber = fiber;                                              \
+          return WREN_RESULT_SUSPENDED;                                        \
+        }                                                                      \
+      } while (false)
+
   #if WREN_COMPUTED_GOTO
 
   static void* dispatchTable[] = {
@@ -902,6 +985,7 @@ static WrenInterpretResult runInterpreter(WrenVM* vm, register ObjFiber* fiber)
       do                                                                       \
       {                                                                        \
         DEBUG_TRACE_INSTRUCTIONS();                                            \
+        DEBUG_LINE_HOOK();                                                     \
         goto *dispatchTable[instruction = (Code)READ_BYTE()];                  \
       } while (false)
 
@@ -910,6 +994,7 @@ static WrenInterpretResult runInterpreter(WrenVM* vm, register ObjFiber* fiber)
   #define INTERPRET_LOOP                                                       \
       loop:                                                                    \
         DEBUG_TRACE_INSTRUCTIONS();                                            \
+        DEBUG_LINE_HOOK();                                                     \
         switch (instruction = (Code)READ_BYTE())
 
   #define CASE_CODE(name)  case CODE_##name
@@ -920,6 +1005,10 @@ static WrenInterpretResult runInterpreter(WrenVM* vm, register ObjFiber* fiber)
   LOAD_FRAME();
 
   Code instruction;
+
+  // Resuming at an error the debugger stopped on: finish it now
+  if (resuming && vm->debugErrorPending) RUNTIME_ERROR();
+
   INTERPRET_LOOP
   {
     CASE_CODE(LOAD_LOCAL_0):
@@ -1464,12 +1553,26 @@ WrenInterpretResult wrenCall(WrenVM* vm, WrenHandle* method)
   vm->fiber->stackTop = &vm->fiber->stack[closure->fn->maxSlots];
   
   wrenCallFunction(vm, vm->fiber, closure, 0);
+  // A new call starts afresh for the debugger: its first line is always a new one
+  vm->debugFn = NULL;
   WrenInterpretResult result = runInterpreter(vm, vm->fiber);
   
   // If the call didn't abort, then set up the API stack to point to the
   // beginning of the stack so the host can access the call's return value.
   if (vm->fiber != NULL) vm->apiStack = vm->fiber->stack;
   
+  return result;
+}
+
+WrenInterpretResult wrenDebugResume(WrenVM* vm)
+{
+  ASSERT(vm->debugFiber != NULL, "Nothing is suspended.");
+  ObjFiber* fiber = vm->debugFiber;
+  vm->debugFiber = NULL;
+  vm->apiStack = NULL;
+  vm->debugResuming = true;
+  WrenInterpretResult result = runInterpreter(vm, fiber);
+  if (vm->fiber != NULL) vm->apiStack = vm->fiber->stack;
   return result;
 }
 

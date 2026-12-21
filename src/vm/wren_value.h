@@ -215,6 +215,16 @@ typedef struct
   // bytecode in the function's bytecode array. The value of that element is
   // the line in the source code that generated that instruction.
   IntBuffer sourceLines;
+
+  // Local variable names, for the debugger: the variable in stack [slot] is called
+  // [name] while the bytecode offset is in [start, end). Heap allocated, owned by the FnDebug.
+  struct FnDebugLocal { char* name; int slot; int start; int end; }* locals;
+  int numLocals;
+  int capacityLocals;
+
+  // The names of the function's upvalues, by index (heap allocated, may be NULL).
+  char** upvalueNames;
+  int numUpvalueNames;
 } FnDebug;
 
 // A loaded module and the top-level variables it defines.
