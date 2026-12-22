@@ -67,6 +67,10 @@ struct WrenVM
   // The number of total allocated bytes that will trigger the next GC.
   size_t nextGC;
 
+  // The "<finalize>" method symbol plus one (0 until a foreign class is bound), so freeing a
+  // foreign object doesn't search the method names.
+  int finalizeSymbolPlusOne;
+
   // The first object in the linked list of all currently allocated objects.
   Obj* first;
 

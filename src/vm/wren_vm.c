@@ -606,6 +606,7 @@ static void bindForeignClass(WrenVM* vm, ObjClass* classObj, ObjModule* module)
   // Add the symbol even if there is no finalizer so we can ensure that the
   // symbol itself is always in the symbol table.
   symbol = wrenSymbolTableEnsure(vm, &vm->methodNames, "<finalize>", 10);
+  vm->finalizeSymbolPlusOne = symbol + 1;
   if (methods.finalize != NULL)
   {
     method.as.foreign = (WrenForeignMethodFn)methods.finalize;
@@ -685,8 +686,9 @@ static void createForeign(WrenVM* vm, ObjFiber* fiber, Value* stack)
 
 void wrenFinalizeForeign(WrenVM* vm, ObjForeign* foreign)
 {
-  // TODO: Don't look up every time.
-  int symbol = wrenSymbolTableFind(&vm->methodNames, "<finalize>", 10);
+  // Looked up once, when the first foreign class was bound (bindForeignClass): searching the
+  // method names for every freed object made collecting foreign garbage slow.
+  int symbol = vm->finalizeSymbolPlusOne - 1;
   ASSERT(symbol != -1, "Should have defined <finalize> symbol.");
 
   // If there are no finalizers, don't finalize it.
