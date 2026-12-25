@@ -39,8 +39,20 @@ typedef enum
   // leaves line hooks to the interpreter (see WREN_AOT_DEBUG_CHECK).
   WREN_AOT_SUSPEND,
   // The fiber finished with no caller. Its result is in fiber->stack[0].
-  WREN_AOT_DONE
+  WREN_AOT_DONE,
+  // The frame returned to its caller in the same fiber: the result is in the
+  // caller's slot and the caller's frame is on top. A native caller that made
+  // the call directly just carries on; the interpreter loop treats it as
+  // WREN_AOT_FRAME.
+  WREN_AOT_RETURN
 } WrenAotStatus;
+
+// How deep native code may call native code directly (on the C stack) before
+// wrenAotCall hands calls to the interpreter loop again. Deep Wren recursion
+// then costs C stack only in bounded steps.
+#ifndef WREN_AOT_MAX_DIRECT_DEPTH
+  #define WREN_AOT_MAX_DIRECT_DEPTH 128
+#endif
 
 typedef int (*WrenAotEntryFn)(WrenVM* vm, ObjFiber* fiber, CallFrame* frame);
 

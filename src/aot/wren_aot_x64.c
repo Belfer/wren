@@ -638,10 +638,54 @@ static bool emitNumFastPath(X64* x, const WirInst* inst, uint32_t* slow1,
   movImm(x, R10, VAL_QNAN);
   loadSlot(x, RAX, receiver);
   loadSlot(x, RDX, receiver + 1);
-  *slow1 = jumpUnlessNum(x, RAX);
-  *slow2 = jumpUnlessNum(x, RDX);
+  *slow1 = (inst->knownNum & 1) ? 0 : jumpUnlessNum(x, RAX);
+  *slow2 = (inst->knownNum & 2) ? 0 : jumpUnlessNum(x, RDX);
   movqToXmm(x, XMM0, RAX);
   movqToXmm(x, XMM1, RDX);
+
+  if (inst->fusedBranch)
+  {
+    // Branch on the comparison instead of making a Bool for the jump after
+    // the call to test. [inst] is in the function's array: the jump follows
+    // it, and the instruction after the jump has a label.
+    const WirInst* jump = inst + 1;
+    bool jumpWhenTrue = jump->op == WIR_JUMP_IF_TRUTHY;
+    int cc;
+    switch (inst->numOp)
+    {
+      case WIR_NUM_LT: ucomisd(x, XMM1, XMM0); cc = CC_A; break;
+      case WIR_NUM_GT: ucomisd(x, XMM0, XMM1); cc = CC_A; break;
+      case WIR_NUM_LE: ucomisd(x, XMM1, XMM0); cc = CC_AE; break;
+      case WIR_NUM_GE: ucomisd(x, XMM0, XMM1); cc = CC_AE; break;
+      default:         ucomisd(x, XMM0, XMM1); cc = -1; break;   // == and !=
+    }
+
+    if (cc == CC_A || cc == CC_AE)
+    {
+      // Unordered (NaN) sets CF and ZF, so A and AE are false for it.
+      int inverse = cc == CC_A ? CC_BE : CC_B;
+      jccLabel(x, jumpWhenTrue ? cc : inverse, jump->target);
+    }
+    else
+    {
+      // == is ZF and not PF; != is not ZF or PF.
+      bool jumpOnEqual = (inst->numOp == WIR_NUM_EQ) == jumpWhenTrue;
+      if (jumpOnEqual)
+      {
+        uint32_t unordered = jcc(x, CC_P);
+        jccLabel(x, CC_E, jump->target);
+        patchHere(x, unordered);
+      }
+      else
+      {
+        jccLabel(x, CC_P, jump->target);
+        jccLabel(x, CC_NE, jump->target);
+      }
+    }
+    jmpLabel(x, inst[2].offset);
+    *done = 0;
+    return true;
+  }
 
   switch (inst->numOp)
   {
@@ -698,7 +742,7 @@ static void emitCall(X64* x, const WirInst* inst)
               emitNumFastPath(x, inst, &slow1, &slow2, &done);
   if (fast)
   {
-    patchHere(x, slow1);
+    if (slow1) patchHere(x, slow1);
     if (slow2) patchHere(x, slow2);
   }
 
@@ -714,7 +758,7 @@ static void emitCall(X64* x, const WirInst* inst)
   reloadFrame(x);
   debugCheck(x);
 
-  if (fast) patchHere(x, done);
+  if (fast && done) patchHere(x, done);
 }
 
 static void emitInst(X64* x, const WirInst* inst)
@@ -1236,7 +1280,17 @@ bool aotEmitX64(AotObject* object, AotX64Target target, const char* name,
   {
     if (function->insts[i].isResume) resumes[resumeCount++] = function->insts[i].offset;
   }
-  emitDispatch(&x, resumes, resumeCount);
+  // A fresh call starts at offset 0: test that before the search.
+  if (resumeCount > 0 && resumes[0] == 0)
+  {
+    test32(&x, RAX, RAX);
+    jccLabel(&x, CC_E, 0);
+    emitDispatch(&x, resumes + 1, resumeCount - 1);
+  }
+  else
+  {
+    emitDispatch(&x, resumes, resumeCount);
+  }
   free(resumes);
 
   for (int i = 0; i < function->count; i++)

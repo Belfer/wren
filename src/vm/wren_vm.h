@@ -128,6 +128,8 @@ struct WrenVM
   int aotModuleCount;
   int aotModuleCapacity;
   WrenAotStats aotStats;
+  // Native frames on the C stack from direct native-to-native calls.
+  int aotDirectDepth;
   // How often native code handed a frame back, by the opcode at that point.
   unsigned int aotFallbackOps[256];
 #endif
@@ -210,7 +212,8 @@ static inline void wrenCallFunction(WrenVM* vm, ObjFiber* fiber,
   // Grow the stack if needed.
   int stackSize = (int)(fiber->stackTop - fiber->stack);
   int needed = stackSize + closure->fn->maxSlots;
-  wrenEnsureStack(vm, fiber, needed);
+  // Checked here too so the common case makes no call.
+  if (fiber->stackCapacity < needed) wrenEnsureStack(vm, fiber, needed);
   
   wrenAppendCallFrame(vm, fiber, closure, fiber->stackTop - numArgs);
 }

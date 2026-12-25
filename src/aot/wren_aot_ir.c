@@ -497,6 +497,71 @@ static bool lower(Analysis* a, const WirOptions* options, WirFunction* f)
   return true;
 }
 
+// Whether slot [slot] certainly holds a Num constant when instruction [i]
+// runs: the last write to it in the straight-line code before [i] is a
+// CONSTANT with a Num, and nothing can jump or resume in between.
+static bool slotIsNumConstant(const WirFunction* f, int i, int slot)
+{
+  for (int j = i - 1; j >= 0; j--)
+  {
+    const WirInst* later = &f->insts[j + 1];
+    if (later->isTarget || later->isResume) return false;
+
+    const WirInst* inst = &f->insts[j];
+    switch (inst->op)
+    {
+      case WIR_CONSTANT:
+        if (inst->dst == slot) return IS_NUM(f->fn->constants.data[inst->index]);
+        break;
+      case WIR_MOVE:
+      case WIR_NULL:
+      case WIR_FALSE:
+      case WIR_TRUE:
+        if (inst->dst == slot) return false;
+        break;
+      default:
+        return false;
+    }
+  }
+  return false;
+}
+
+static bool isComparison(WirNumOp op)
+{
+  return op == WIR_NUM_LT || op == WIR_NUM_GT || op == WIR_NUM_LE ||
+         op == WIR_NUM_GE || op == WIR_NUM_EQ || op == WIR_NUM_NE;
+}
+
+// Facts about Num calls that let backends do less on the fast path.
+static void markNumFacts(WirFunction* f)
+{
+  for (int i = 0; i < f->count; i++)
+  {
+    WirInst* inst = &f->insts[i];
+    if (inst->op != WIR_CALL || inst->numOp == WIR_NUM_NONE) continue;
+
+    if (slotIsNumConstant(f, i, inst->base)) inst->knownNum |= 1;
+    if (inst->argc == 2 && slotIsNumConstant(f, i, inst->base + 1))
+    {
+      inst->knownNum |= 2;
+    }
+
+    // CODE_AND and CODE_OR lower to the same WIR jumps but keep the value
+    // on one path, so only CODE_JUMP_IF fuses.
+    if (isComparison(inst->numOp) && i + 2 < f->count)
+    {
+      WirInst* jump = &f->insts[i + 1];
+      if ((jump->op == WIR_JUMP_IF_FALSY || jump->op == WIR_JUMP_IF_TRUTHY) &&
+          jump->src == inst->base &&
+          f->fn->code.data[jump->offset] == CODE_JUMP_IF)
+      {
+        inst->fusedBranch = true;
+        f->insts[i + 2].isTarget = true;
+      }
+    }
+  }
+}
+
 void wirLower(ObjFn* fn, const WirOptions* options, WirFunction* result)
 {
   memset(result, 0, sizeof(*result));
@@ -509,6 +574,7 @@ void wirLower(ObjFn* fn, const WirOptions* options, WirFunction* result)
 
   if (decode(&a) && analyse(&a)) lower(&a, options, result);
   if (a.error != NULL) result->error = a.error;
+  if (result->error == NULL) markNumFacts(result);
 
   free(a.offsets);
   free(a.indexOf);

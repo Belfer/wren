@@ -21,10 +21,10 @@ static WrenVM* vm = NULL;
     WrenAotStats stats;
     wrenAotGetStats(vm, &stats);
     fprintf(stderr, "[aot] modules=%d functions=%d rejected=%d entries=%llu "
-                    "fallbacks=%llu\n",
+                    "fallbacks=%llu direct=%llu\n",
             stats.modulesAttached, stats.functionsAttached,
             stats.modulesRejected, stats.nativeEntries,
-            stats.interpreterFallbacks);
+            stats.interpreterFallbacks, stats.directCalls);
   }
 #endif
 

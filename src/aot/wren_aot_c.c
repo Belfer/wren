@@ -34,6 +34,22 @@ static const char* numExpression(WirNumOp op)
 
 // Emits "if (operands are Nums) { result } else" ahead of the normal call, so
 // the call only runs when the fast path doesn't apply.
+// The C condition for a Num comparison, for fused branches.
+static const char* numCondition(WirNumOp op)
+{
+  switch (op)
+  {
+    case WIR_NUM_LT: return "x < y";
+    case WIR_NUM_GT: return "x > y";
+    case WIR_NUM_LE: return "x <= y";
+    case WIR_NUM_GE: return "x >= y";
+    case WIR_NUM_EQ: return "x == y";
+    case WIR_NUM_NE: return "x != y";
+    default: return NULL;
+  }
+}
+
+// [inst] is in an array of instructions: a fused branch reads the two after it.
 static void emitNumFastPath(AotBuffer* out, const WirInst* inst)
 {
   const char* expression = numExpression(inst->numOp);
@@ -41,15 +57,39 @@ static void emitNumFastPath(AotBuffer* out, const WirInst* inst)
 
   if (inst->argc == 2)
   {
+    char test[96];
+    if (inst->knownNum == 3) snprintf(test, sizeof(test), "1");
+    else if (inst->knownNum == 1) snprintf(test, sizeof(test), "IS_NUM(S[%d])", receiver + 1);
+    else if (inst->knownNum == 2) snprintf(test, sizeof(test), "IS_NUM(S[%d])", receiver);
+    else snprintf(test, sizeof(test), "IS_NUM(S[%d]) && IS_NUM(S[%d])", receiver, receiver + 1);
+
+    if (inst->fusedBranch)
+    {
+      // Branch on the comparison; the jump instruction after the call only
+      // runs after the slow path.
+      const WirInst* jump = inst + 1;
+      aotBufferPrintf(out,
+                      "  if (%s)\n"
+                      "  {\n"
+                      "    double x = WREN_AOT_NUM(%d), y = WREN_AOT_NUM(%d);\n"
+                      "    if (%s(%s)) goto L%d;\n"
+                      "    goto L%d;\n"
+                      "  }\n"
+                      "  else\n",
+                      test, receiver, receiver + 1,
+                      jump->op == WIR_JUMP_IF_FALSY ? "!" : "",
+                      numCondition(inst->numOp), jump->target, inst[2].offset);
+      return;
+    }
+
     aotBufferPrintf(out,
-                    "  if (IS_NUM(S[%d]) && IS_NUM(S[%d]))\n"
+                    "  if (%s)\n"
                     "  {\n"
                     "    double x = WREN_AOT_NUM(%d), y = WREN_AOT_NUM(%d);\n"
                     "    S[%d] = %s;\n"
                     "  }\n"
                     "  else\n",
-                    receiver, receiver + 1, receiver, receiver + 1,
-                    receiver, expression);
+                    test, receiver, receiver + 1, receiver, expression);
   }
   else
   {

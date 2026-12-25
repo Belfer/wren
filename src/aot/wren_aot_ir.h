@@ -113,6 +113,15 @@ typedef struct
   // Native code can be entered here (start, after a call that can change
   // frames). The backend needs a label and an entry.
   bool isResume;
+
+  // For a WIR_CALL with a Num comparison: the next instruction is a
+  // WIR_JUMP_IF_* from CODE_JUMP_IF that tests and pops this result, so the
+  // fast path may branch on the comparison directly and skip that jump. The
+  // instruction after the jump is then a target.
+  bool fusedBranch;
+  // For a WIR_CALL with a Num operator: bit 0 if the receiver, bit 1 if the
+  // argument, is certainly a Num (a Num constant stored just before).
+  uint8_t knownNum;
 } WirInst;
 
 typedef struct

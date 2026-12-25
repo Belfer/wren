@@ -396,6 +396,7 @@ typedef struct
   int modulesRejected;    // source-hash matches that failed the shape check
   unsigned long long nativeEntries;        // times the VM entered native code
   unsigned long long interpreterFallbacks; // times native code handed a frame back
+  unsigned long long directCalls;          // native-to-native calls that skipped the loop
 } WrenAotStats;
 
 WREN_API void wrenAotRegister(WrenVM* vm, const WrenAotModule* module);

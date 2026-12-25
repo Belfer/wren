@@ -1507,6 +1507,7 @@ aotEnter:
     switch (status)
     {
       case WREN_AOT_FRAME:
+      case WREN_AOT_RETURN:
         fiber = vm->fiber;
         if (fiber == NULL) return WREN_RESULT_SUCCESS;
         if (wrenHasError(fiber))
@@ -2172,6 +2173,27 @@ void wrenSetUserData(WrenVM* vm, void* userData)
 
 #if WREN_AOT
 
+// Runs the native code of the frame wrenCallFunction just pushed, if it has
+// some and the C stack has room, instead of returning to the interpreter loop.
+// Everything either side needs is in the fiber's frames, so any status other
+// than a plain return can still unwind to the loop from here: it reloads
+// whatever frame is on top.
+static int aotEnterPushedFrame(WrenVM* vm, ObjFiber* fiber)
+{
+  CallFrame* frame = &fiber->frames[fiber->numFrames - 1];
+  const WrenAotFunction* aot = frame->closure->fn->aot;
+  if (aot == NULL || vm->aotDirectDepth >= WREN_AOT_MAX_DIRECT_DEPTH)
+  {
+    return WREN_AOT_FRAME;
+  }
+
+  vm->aotStats.directCalls++;
+  vm->aotDirectDepth++;
+  int status = aot->entry(vm, fiber, frame);
+  vm->aotDirectDepth--;
+  return status == WREN_AOT_RETURN ? WREN_AOT_CONTINUE : status;
+}
+
 int wrenAotCall(WrenVM* vm, ObjFiber* fiber, Value* args, int numArgs,
                 int symbol, ObjClass* classObj)
 {
@@ -2200,7 +2222,7 @@ int wrenAotCall(WrenVM* vm, ObjFiber* fiber, Value* args, int numArgs,
     case METHOD_FUNCTION_CALL:
       if (!checkArity(vm, args[0], numArgs)) return WREN_AOT_ERROR;
       method->as.primitive(vm, args);
-      return WREN_AOT_FRAME;
+      return aotEnterPushedFrame(vm, fiber);
 
     case METHOD_FOREIGN:
       callForeign(vm, fiber, method->as.foreign, numArgs);
@@ -2208,8 +2230,34 @@ int wrenAotCall(WrenVM* vm, ObjFiber* fiber, Value* args, int numArgs,
       return WREN_AOT_CONTINUE;
 
     case METHOD_BLOCK:
-      wrenCallFunction(vm, fiber, (ObjClosure*)method->as.closure, numArgs);
-      return WREN_AOT_FRAME;
+    {
+      // wrenCallFunction and aotEnterPushedFrame, written out: this is the
+      // hottest path between native functions.
+      ObjClosure* closure = (ObjClosure*)method->as.closure;
+      ObjFn* fn = closure->fn;
+      if (fiber->numFrames >= fiber->frameCapacity ||
+          fiber->stackCapacity < (int)(fiber->stackTop - fiber->stack) + fn->maxSlots)
+      {
+        wrenCallFunction(vm, fiber, closure, numArgs);
+        return aotEnterPushedFrame(vm, fiber);
+      }
+
+      CallFrame* frame = &fiber->frames[fiber->numFrames++];
+      frame->stackStart = fiber->stackTop - numArgs;
+      frame->closure = closure;
+      frame->ip = fn->code.data;
+
+      const WrenAotFunction* aot = fn->aot;
+      if (aot == NULL || vm->aotDirectDepth >= WREN_AOT_MAX_DIRECT_DEPTH)
+      {
+        return WREN_AOT_FRAME;
+      }
+      vm->aotStats.directCalls++;
+      vm->aotDirectDepth++;
+      int status = aot->entry(vm, fiber, frame);
+      vm->aotDirectDepth--;
+      return status == WREN_AOT_RETURN ? WREN_AOT_CONTINUE : status;
+    }
 
     case METHOD_NONE:
       UNREACHABLE();
@@ -2253,6 +2301,7 @@ int wrenAotReturn(WrenVM* vm, ObjFiber* fiber, Value result)
     // caller expects it, and discard the frame's other slots.
     stackStart[0] = result;
     fiber->stackTop = stackStart + 1;
+    return WREN_AOT_RETURN;
   }
 
   return WREN_AOT_FRAME;
