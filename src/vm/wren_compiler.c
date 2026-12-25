@@ -3368,7 +3368,13 @@ static bool matchAttribute(Compiler* compiler) {
     bool runtimeAccess = match(compiler, TOKEN_BANG);
     if(match(compiler, TOKEN_NAME)) 
     {
+      WrenVM* vm = compiler->parser->vm;
+
+      // The name's string is only referenced by the parser's token until it
+      // gets added to an attribute map, so keep it rooted while more tokens
+      // are lexed.
       Value group = compiler->parser->previous.value;
+      wrenPushRoot(vm, AS_OBJ(group));
       TokenType ahead = peek(compiler);
       if(ahead == TOKEN_EQ || ahead == TOKEN_LINE)
       {
@@ -3393,12 +3399,14 @@ static bool matchAttribute(Compiler* compiler) {
           {
             consume(compiler, TOKEN_NAME, "Expect name for attribute key.");
             Value key = compiler->parser->previous.value;
+            if(IS_OBJ(key)) wrenPushRoot(vm, AS_OBJ(key));
             Value value = NULL_VAL;
             if(match(compiler, TOKEN_EQ))
             {
               value = consumeLiteral(compiler, "Expect a Bool, Num, String or Identifier literal for an attribute value.");
             }
             if(runtimeAccess) addToAttributeGroup(compiler, group, key, value);
+            if(IS_OBJ(key)) wrenPopRoot(vm);
             ignoreNewlines(compiler);
             if(!match(compiler, TOKEN_COMMA)) break;
             ignoreNewlines(compiler);
@@ -3413,6 +3421,8 @@ static bool matchAttribute(Compiler* compiler) {
       {
         error(compiler, "Expect an equal, newline or grouping after an attribute key.");
       }
+
+      wrenPopRoot(vm); // group.
     }
     else 
     {
@@ -3575,8 +3585,14 @@ static void classDefinition(Compiler* compiler, bool isForeign)
         ? wrenNewMap(compiler->parser->vm) 
         : NULL;
   classInfo.methodAttributes = NULL;
-  // Copy any existing attributes into the class
+  // Copy any existing attributes into the class. The map isn't reachable from
+  // the compiler until enclosingClass is set below, so keep it rooted.
+  if (classInfo.classAttributes != NULL)
+  {
+    wrenPushRoot(compiler->parser->vm, (Obj*)classInfo.classAttributes);
+  }
   copyAttributes(compiler, classInfo.classAttributes);
+  if (classInfo.classAttributes != NULL) wrenPopRoot(compiler->parser->vm);
 
   // Set up a symbol table for the class's fields. We'll initially compile
   // them to slots starting at zero. When the method is bound to the class, the
@@ -3977,7 +3993,9 @@ static void addToAttributeGroup(Compiler* compiler,
   if(IS_UNDEFINED(groupMapValue)) 
   {
     groupMapValue = OBJ_VAL(wrenNewMap(vm));
+    wrenPushRoot(vm, AS_OBJ(groupMapValue));
     wrenMapSet(vm, compiler->attributes, group, groupMapValue);
+    wrenPopRoot(vm);
   }
 
   //we store them as a map per so we can maintain duplicate keys 
@@ -3990,7 +4008,9 @@ static void addToAttributeGroup(Compiler* compiler,
   if(IS_UNDEFINED(keyItemsValue)) 
   {
     keyItemsValue = OBJ_VAL(wrenNewList(vm, 0));
+    wrenPushRoot(vm, AS_OBJ(keyItemsValue));
     wrenMapSet(vm, groupMap, key, keyItemsValue);
+    wrenPopRoot(vm);
   }
 
   //keyItems.add(value)
@@ -4143,7 +4163,9 @@ static void copyMethodAttributes(Compiler* compiler, bool isForeign,
   
   // Store the method attributes in the class map
   Value key = wrenNewStringLength(vm, fullSignatureWithPrefix, fullLength);
+  wrenPushRoot(vm, AS_OBJ(key));
   wrenMapSet(vm, compiler->enclosingClass->methodAttributes, key, OBJ_VAL(methodAttr));
+  wrenPopRoot(vm); // key.
 
-  wrenPopRoot(vm);
+  wrenPopRoot(vm); // methodAttr.
 }
