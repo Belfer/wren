@@ -253,6 +253,7 @@ static ObjUpvalue* captureUpvalue(WrenVM* vm, ObjFiber* fiber, Value* local)
   if (fiber->openUpvalues == NULL)
   {
     fiber->openUpvalues = wrenNewUpvalue(vm, local);
+    fiber->openUpvalues->closed = OBJ_VAL(fiber);
     return fiber->openUpvalues;
   }
 
@@ -274,6 +275,7 @@ static ObjUpvalue* captureUpvalue(WrenVM* vm, ObjFiber* fiber, Value* local)
   // upvalue for it already. Make a new one and link it in in the right
   // place to keep the list sorted.
   ObjUpvalue* createdUpvalue = wrenNewUpvalue(vm, local);
+  createdUpvalue->closed = OBJ_VAL(fiber);
   if (prevUpvalue == NULL)
   {
     // The new one is the first one in the list.
