@@ -668,3 +668,131 @@ the x64 object, which is also a link dependency) depend on `prebuild`.
   obvious next step.
 - The workflow runs `.travis.sh` on pushes and pull requests to `main`, or
   by hand (`workflow_dispatch`) on any branch. It has not run on GitHub yet.
+
+## 15. Milestone 5: status
+
+Milestone 5 is about speed. A profile came first. It was taken with a small
+sampling profiler (it suspends the process and reads the instruction pointer
+about 1000 times a second) on the x64 runner. On `fib`, the native function
+itself took 44% of the time. The rest was call machinery: `wrenAotCall` 21%,
+the interpreter loop picking up the new frame 12%, `wrenCallFunction` 11%
+and `wrenAotReturn` 7.5%. `delta_blue` was much the same, at about 46% call
+machinery. So the work went into calls first, then branches.
+
+### What changed
+
+- **Direct native-to-native calls.** When `wrenAotCall` pushes a frame for a
+  block method or `Fn.call` whose function has native code, it now runs
+  that code straight away on the C stack, instead of returning
+  `WREN_AOT_FRAME` so the interpreter loop can enter it. A new status,
+  `WREN_AOT_RETURN`, is what `wrenAotReturn` reports when a function returns
+  into a caller on the same fiber. A direct caller treats it as "carry on":
+  the callee has already put its result in the caller's slot. Every other
+  status (`FRAME` after a fiber switch or the end of a fiber, `ERROR`,
+  `SUSPEND`, `INTERPRET`) is passed down unchanged. Each native frame on the
+  C stack returns it in turn until it reaches the interpreter loop, which
+  reloads the fiber's top frame as before. Nothing about the frame or fiber
+  state changes: native code still keeps everything in the fiber's frames,
+  so the loop can take over at any point.
+- **Depth limit.** Direct calls nest on the C stack, so they stop at
+  `WREN_AOT_MAX_DIRECT_DEPTH` (128, `vm->aotDirectDepth`). Past that depth a
+  call returns `WREN_AOT_FRAME` as before, and the loop enters the callee,
+  which starts a fresh run of direct calls. The C stack therefore stays
+  bounded however deep the Wren recursion goes.
+  `test/language/method/deep_recursion.wren` recurses 50,000 deep through
+  methods, `Fn.call` and constructors, then aborts a fiber from the bottom
+  and catches it with `try`.
+- **The block call path inline.** The common case of a block method call
+  (frame and stack capacity already enough) is written out in
+  `wrenAotCall`: no call to `wrenCallFunction`, and no second look at the
+  frame. `wrenCallFunction` itself now checks the stack capacity before it
+  calls `wrenEnsureStack`.
+- **Comparison and branch fusion.** WIR marks a `Num` comparison
+  (`<`, `<=`, `>`, `>=`, `==`, `!=`) whose result goes straight into a
+  `JUMP_IF` (`fusedBranch`). When both operands are numbers, the backends
+  branch on the comparison and never make the `Bool` value. Otherwise the
+  slow path makes the call as before and then tests the result. `AND` and
+  `OR` keep their operand as the expression's value, so they don't fuse.
+  NaN is handled: the x64 code uses the unsigned condition codes from
+  `ucomisd` and checks the parity flag for `==` and `!=`.
+  `test/core/number/compare_in_branch.wren` covers every operator, both
+  branch directions, NaN, constants and non-number operands.
+- **Known numbers.** An operand that WIR knows is a `Num` constant
+  (`knownNum`) skips its tag check, so `i < 10` checks one tag, not two.
+- **Fresh calls first.** A native function's entry decides where to start
+  from the frame's bytecode offset. It now tests offset 0 (a fresh call,
+  by far the most common case) before the search over its resume points.
+- **Stats.** `WrenAotStats` has a new counter, `directCalls`, printed by the
+  test runner as `direct=`.
+
+### Not done, and why
+
+- **Slots in registers between resume points.** The design (section 9)
+  planned this. The profile argues against doing it now. Slot loads and
+  stores hit L1, and the hot functions in the benchmarks make a call every
+  few instructions. A call is a resume point, and at a resume point every
+  live value must be in the fiber's stack: the GC scans it, and the
+  interpreter may take the frame over. So most register windows would be a
+  handful of instructions long, and the time is in the calls, not the slot
+  traffic. Where gcc beats the x64 backend (`delta_blue`, `method_call`),
+  it does so by keeping loaded fields and receiver classes in registers
+  across the fast paths. A register allocator would need a liveness pass in
+  WIR and spill code at every resume point. It is still worth doing once
+  calls are cheaper, but it is a milestone of its own.
+- **Inline caches.** Wren finds a method by indexing the class's method
+  table with the call's symbol, with no hashing or search. A cache would
+  save one bounds check and one load per call, so it is not worth the code.
+  The cost is in setting up the frame, which the direct-call path now cuts.
+
+### Results
+
+- Windows (VS 2022) and Linux (gcc 13.3): 869/869 in Release and Debug on
+  the interpreter, the C backend and the x64 backend.
+- `util/aot_coverage.py`, both backends, on both systems: 2,536 functions
+  attached, 0 rejected, 18 intended fallbacks (the debugger test), 928,595
+  native entries.
+- `deep_recursion.wren` on the x64 runner: 161,465 native entries, 208,391
+  direct calls, no fallbacks.
+- GC stress (Windows): the interpreter and both AOT runners fail the same
+  eight tests as before (class attributes, `deeply_nested_gc`,
+  `many_reallocations`, `sample_count_multiple`). A few `test/api` tests
+  fail on some runs and not others, in the plain interpreter too. That is
+  the VM use-after-free from section 14, which branch `gc-stress-fix`
+  fixes. Under stress the `wren_aot` tool itself hits that bug, so the AOT
+  runners were linked against the output of a normal build.
+- Speed on Linux, ms, best of 7 (interpreter / C via gcc / x64), on the
+  same i7-6700HQ as section 14, with the machine idle:
+
+  | benchmark       | interpreter | C (gcc) | x64  | x64 in M4 |
+  |-----------------|------------:|--------:|-----:|----------:|
+  | `fib`           |         235 |     105 |  115 |       205 |
+  | `string_equals` |         208 |     139 |  149 |       172 |
+  | `delta_blue`    |         145 |     106 |  119 |       175 |
+  | `for`           |          99 |      67 |   69 |        72 |
+  | `binary_trees`  |         261 |     195 |  198 |       236 |
+  | `map_numeric`   |        1212 |    1115 | 1122 |      1281 |
+  | `method_call`   |         116 |      84 |   99 |       161 |
+
+  The section 14 figures came from a noisier run, so compare the x64
+  column with the interpreter in the same row rather than with the old
+  column. Measured that way, `fib` went from 1.4× to 2.0× the
+  interpreter's speed, `delta_blue` from 1.1× to 1.2×, and `method_call`
+  from slower than the interpreter (0.9×) to 1.2×.
+- Speed on Windows, best of 7, during one run on a busy machine, so read
+  these as ratios: interpreter / C / x64 `fib` 287 / 139 / 138, `delta_blue`
+  231 / 166 / 167, `method_call` 186 / 111 / 134, `binary_trees` 348 / 273 /
+  275, `string_equals` 264 / 191 / 167. In milestone 3, x64 was 1.6× the
+  interpreter on `fib` and slightly slower than it on `method_call`. Now it
+  is 2.1× on `fib` and 1.4× on `method_call`.
+- On an idle Windows machine earlier in the milestone, steps toward these
+  numbers were measured on `fib` (x64, ms): 144 before, 124 with direct
+  calls, 109 with fusion and known numbers, and 86 with the block path
+  inline. The interpreter took 245.
+
+### Next
+
+- Registers between resume points (see above), now that calls cost less.
+- Primitive calls are still made through `wrenAotCall`. Calling the most
+  common `Num`, `List` and `Map` primitives directly, with a check on the
+  receiver's class, would cut that cost the same way.
+- Milestone 6: aarch64.
