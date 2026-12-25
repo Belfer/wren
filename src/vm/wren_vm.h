@@ -121,6 +121,16 @@ struct WrenVM
   ObjFiber* debugFiber;   // the suspended fiber, or NULL
   bool debugErrorPending; // suspended at an error: resuming finishes it
   bool debugResuming;     // runInterpreter is continuing a suspended fiber
+
+#if WREN_AOT
+  // Registered ahead-of-time modules, and counters for wrenAotGetStats().
+  const WrenAotModule** aotModules;
+  int aotModuleCount;
+  int aotModuleCapacity;
+  WrenAotStats aotStats;
+  // How often native code handed a frame back, by the opcode at that point.
+  unsigned int aotFallbackOps[256];
+#endif
 };
 
 // A generic allocation function that handles all explicit memory management.

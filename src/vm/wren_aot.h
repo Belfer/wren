@@ -1,0 +1,170 @@
+#ifndef wren_aot_h
+#define wren_aot_h
+
+// Ahead-of-time compiled code: the run-time side.
+//
+// The wren_aot tool translates a module's bytecode into native code (see
+// doc/aot/DESIGN.md). Each translated ObjFn gets one native entry function.
+// Native code works on the same state as the interpreter: the fiber's value
+// stack, the CallFrame and frame->ip. It runs from the resume point named by
+// frame->ip until it needs the interpreter loop, then returns a status.
+//
+// Generated code includes this header and is compiled against this exact VM
+// version. WREN_AOT_ABI_VERSION guards against mixing versions.
+
+#include "wren_common.h"
+
+#if WREN_AOT
+
+#include "wren_value.h"
+#include "wren_vm.h"
+
+// Bump whenever the generated code's expectations of the VM change.
+#define WREN_AOT_ABI_VERSION 1
+
+// What a native function asks the interpreter loop to do next.
+typedef enum
+{
+  // Keep going in native code. Only returned by helpers, never by an entry.
+  WREN_AOT_CONTINUE = 0,
+  // The fiber or its frames changed. Reload and run whatever is on top.
+  WREN_AOT_FRAME,
+  // The current fiber has an error. Run the normal runtime error path.
+  WREN_AOT_ERROR,
+  // Interpret this frame from frame->ip.
+  WREN_AOT_INTERPRET,
+  // The debugger's line hook asked to stop at frame->ip.
+  WREN_AOT_SUSPEND,
+  // The fiber finished with no caller. Its result is in fiber->stack[0].
+  WREN_AOT_DONE
+} WrenAotStatus;
+
+typedef int (*WrenAotEntryFn)(WrenVM* vm, ObjFiber* fiber, CallFrame* frame);
+
+typedef struct sWrenAotFunction
+{
+  WrenAotEntryFn entry;
+  // Hash of the function's bytecode with VM-specific operands masked out, from
+  // wrenAotHashFn(). Attach refuses on a mismatch.
+  unsigned long long shapeHash;
+} WrenAotFunction;
+
+struct WrenAotModule
+{
+  int abiVersion;
+  const char* name;            // For diagnostics only.
+  unsigned long long sourceHash;
+  int sourceLength;
+  int numFunctions;
+  // In wrenAotCollectFunctions() order.
+  const WrenAotFunction* functions;
+};
+
+// Shared by the tool and the run-time attach --------------------------------
+
+// Returns the size in bytes of the instruction at [ip] in [fn], operands
+// included.
+int wrenAotInstructionSize(ObjFn* fn, int ip);
+
+unsigned long long wrenAotHashSource(const char* source, int length);
+unsigned long long wrenAotHashFn(ObjFn* fn);
+
+// Writes [fn] and every function nested in its constants, pre-order, into
+// [out] (up to [capacity]) and returns how many there are in total.
+int wrenAotCollectFunctions(ObjFn* fn, ObjFn** out, int capacity);
+
+// Called by the VM after it compiles [source] into [fn].
+void wrenAotAttach(WrenVM* vm, ObjFn* fn, const char* source);
+
+// Helpers called from native code (defined in wren_vm.c) ---------------------
+
+// Calls the method [symbol] on the receiver in args[0], looking it up in
+// [classObj] or, when that is NULL, in the receiver's class. fiber->stackTop
+// must be just past the arguments and frame->ip must already be saved.
+// Returns WREN_AOT_CONTINUE with the result in args[0], or the status to
+// return from native code.
+int wrenAotCall(WrenVM* vm, ObjFiber* fiber, Value* args, int numArgs,
+                int symbol, ObjClass* classObj);
+
+// Returns [result] from the top frame of [fiber].
+int wrenAotReturn(WrenVM* vm, ObjFiber* fiber, Value result);
+
+// Makes a closure for [function] in [*slot], capturing upvalues as described
+// by the CODE_CLOSURE operands at [upvalueOperands].
+void wrenAotMakeClosure(WrenVM* vm, ObjFiber* fiber, CallFrame* frame,
+                        Value* slot, ObjFn* function,
+                        const uint8_t* upvalueOperands);
+
+void wrenAotCloseUpvalues(ObjFiber* fiber, Value* last);
+void wrenAotForeignConstruct(WrenVM* vm, ObjFiber* fiber, Value* stackStart);
+void wrenAotCreateClass(WrenVM* vm, int numFields, ObjModule* module);
+void wrenAotEndClass(WrenVM* vm);
+void wrenAotBindMethod(WrenVM* vm, bool isStatic, int symbol,
+                       ObjModule* module, ObjClass* classObj, Value method);
+Value wrenAotImportModule(WrenVM* vm, Value name);
+Value wrenAotGetModuleVariable(WrenVM* vm, ObjModule* module, Value name);
+bool wrenAotLineHook(WrenVM* vm, ObjFiber* fiber, ObjFn* fn, uint8_t* ip);
+
+// Building blocks for generated C --------------------------------------------
+//
+// Inside an entry function: [vm], [fiber] and [frame] are the parameters, [S]
+// is the frame's first stack slot, [K] the constants and [code] the bytecode.
+// Offsets are bytecode offsets; depths count stack slots from [S].
+
+#define WREN_AOT_BEGIN()                                                       \
+    ObjFn* fn = frame->closure->fn;                                            \
+    const uint8_t* code = fn->code.data;                                       \
+    Value* K = fn->constants.data;                                             \
+    Value* S = frame->stackStart;                                              \
+    ObjUpvalue** UV = frame->closure->upvalues;                                \
+    (void)K; (void)S; (void)UV
+
+#define WREN_AOT_IP()        ((int)(frame->ip - code))
+#define WREN_AOT_SAVE(off)   (frame->ip = (uint8_t*)code + (off))
+#define WREN_AOT_SYNC(depth) (fiber->stackTop = S + (depth))
+
+// After anything that may have grown the fiber's stack.
+#define WREN_AOT_RELOAD()                                                      \
+    (frame = &fiber->frames[fiber->numFrames - 1], S = frame->stackStart)
+
+// Operands that differ between VMs (method symbols, module variable indices)
+// or that the VM patches at run time (field indices) are read from the
+// function's own bytecode, never baked into native code.
+#define WREN_AOT_U8(off)  ((int)code[off])
+#define WREN_AOT_U16(off) ((int)((code[off] << 8) | code[(off) + 1]))
+
+#define WREN_AOT_FIELDS(value) (AS_INSTANCE(value)->fields)
+#define WREN_AOT_MODVARS()     (fn->module->variables.data)
+
+#define WREN_AOT_CALL(next, depth, base, argc, symbolOff, classObj)            \
+    do                                                                         \
+    {                                                                          \
+      int aotStatus_;                                                          \
+      WREN_AOT_SAVE(next);                                                     \
+      WREN_AOT_SYNC(depth);                                                    \
+      aotStatus_ = wrenAotCall(vm, fiber, S + (base), (argc),                  \
+                               WREN_AOT_U16(symbolOff), (classObj));           \
+      if (aotStatus_ != WREN_AOT_CONTINUE) return aotStatus_;                  \
+      WREN_AOT_RELOAD();                                                       \
+    } while (false)
+
+#define WREN_AOT_CHECK_ERROR()                                                 \
+    do { if (wrenHasError(fiber)) return WREN_AOT_ERROR; } while (false)
+
+// The debugger's line hook, at a point where the interpreter could stop.
+#define WREN_AOT_LINE(off, depth)                                              \
+    do                                                                         \
+    {                                                                          \
+      if (vm->debugLineHook)                                                   \
+      {                                                                        \
+        WREN_AOT_SAVE(off);                                                    \
+        WREN_AOT_SYNC(depth);                                                  \
+        if (wrenAotLineHook(vm, fiber, fn, (uint8_t*)code + (off)))            \
+        {                                                                      \
+          return WREN_AOT_SUSPEND;                                             \
+        }                                                                      \
+      }                                                                        \
+    } while (false)
+
+#endif // WREN_AOT
+#endif

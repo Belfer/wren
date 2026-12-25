@@ -58,6 +58,11 @@ project "wren"
     "../../src/**.c"
   }
 
+  -- The AOT compiler is its own program (wren_aot below).
+  removefiles {
+    "../../src/aot/**"
+  }
+
   includedirs {
     "../../src/include",
     "../../src/vm",
@@ -74,6 +79,11 @@ project "wren_shared"
   files {
     "../../src/**.h",
     "../../src/**.c"
+  }
+
+  -- The AOT compiler is its own program (wren_aot below).
+  removefiles {
+    "../../src/aot/**"
   }
 
   includedirs {
@@ -100,4 +110,68 @@ project "wren_test"
 
   includedirs {
     "../../src/include"
+  }
+
+-- The ahead-of-time compiler (see doc/aot/DESIGN.md).
+project "wren_aot"
+  kind "ConsoleApp"
+  language "C"
+  cdialect "C99"
+  targetdir "../../bin"
+  dependson "wren"
+  links { "wren" }
+
+  files {
+    "../../src/aot/*.c",
+    "../../src/aot/*.h"
+  }
+
+  includedirs {
+    "../../src/include",
+    "../../src/vm",
+    "../../src/aot"
+  }
+
+-- The test runner with native code for every test module. Before building it
+-- runs wren_aot over test/ into build/aot_test. Run the suite with:
+--   python util/test.py --suffix=_aot
+project "wren_test_aot"
+  kind "ConsoleApp"
+  language "C"
+  cdialect "C99"
+  targetdir "../../bin"
+  targetname "wren_test_aot"
+  dependson { "wren", "wren_aot" }
+  links { "wren" }
+  defines { "WREN_AOT_TEST" }
+
+  filter "configurations:Debug"
+    targetsuffix "_d"
+  filter {}
+
+  files {
+    "../../test/main.c",
+    "../../test/test.c",
+    "../../test/test.h",
+    "../../test/api/*.c",
+    "../../test/api/*.h",
+    "../../build/aot_test/aot_tests.c",
+    "../../build/aot_test/aot_tests_0.c",
+    "../../build/aot_test/aot_tests_1.c",
+    "../../build/aot_test/aot_tests_2.c",
+    "../../build/aot_test/aot_tests_3.c",
+    "../../build/aot_test/aot_tests_4.c",
+    "../../build/aot_test/aot_tests_5.c",
+    "../../build/aot_test/aot_tests_6.c",
+    "../../build/aot_test/aot_tests_7.c"
+  }
+
+  includedirs {
+    "../../src/include",
+    "../../src/vm"
+  }
+
+  prebuildcommands {
+    "{MKDIR} \"%{wks.location}/../../build/aot_test\"",
+    "\"%{wks.location}/../../bin/wren_aot%{cfg.buildcfg == 'Debug' and '_d' or ''}\" --split 8 --table wrenAotTestModules -o \"%{wks.location}/../../build/aot_test/aot_tests\" --dir \"%{wks.location}/../../test\""
   }

@@ -75,6 +75,13 @@
 // Set this to trace each instruction as it's executed.
 #define WREN_DEBUG_TRACE_INSTRUCTIONS 0
 
+// Set this to false to build the VM without support for ahead-of-time compiled
+// functions (see doc/aot/DESIGN.md). With it on, the only cost when no AOT
+// modules are registered is one check each time the interpreter changes frame.
+#ifndef WREN_AOT
+  #define WREN_AOT 1
+#endif
+
 // The maximum number of module-level variables that may be defined at one time.
 // This limitation comes from the 16 bits used for the arguments to
 // `CODE_LOAD_MODULE_VAR` and `CODE_STORE_MODULE_VAR`.

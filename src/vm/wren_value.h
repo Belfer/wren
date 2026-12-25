@@ -275,6 +275,12 @@ typedef struct
   // only be set for fns, and not ObjFns that represent methods or scripts.
   int arity;
   FnDebug* debug;
+
+#if WREN_AOT
+  // Native code for this function, attached when its module matched a
+  // registered AOT module. NULL when the function runs interpreted.
+  const struct sWrenAotFunction* aot;
+#endif
 } ObjFn;
 
 // An instance of a first-class function and the environment it has closed over.

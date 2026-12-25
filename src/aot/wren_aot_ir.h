@@ -1,0 +1,129 @@
+#ifndef wren_aot_ir_h
+#define wren_aot_ir_h
+
+// The front half of the AOT compiler: decodes a function's bytecode, works out
+// its control flow and stack depths, and lowers it to WIR, a target-independent
+// list of operations on numbered stack slots. Every backend (C now, x64 and
+// aarch64 later) works from WIR only.
+//
+// Slots are the frame's stack slots, counted from frame->stackStart, exactly as
+// the interpreter lays them out. Offsets are bytecode offsets into the ObjFn;
+// they name resume points and the operands that native code reads from the
+// bytecode at run time (see wren_aot.h).
+
+#include <stdbool.h>
+
+#include "wren_value.h"
+
+typedef enum
+{
+  // dst <- constant [index]
+  WIR_CONSTANT,
+  // dst <- null / false / true
+  WIR_NULL,
+  WIR_FALSE,
+  WIR_TRUE,
+  // dst <- src
+  WIR_MOVE,
+  // dst <- upvalue [index] ; upvalue [index] <- src
+  WIR_LOAD_UPVALUE,
+  WIR_STORE_UPVALUE,
+  // dst <- module variable whose index is the u16 at [operand] ; and store.
+  WIR_LOAD_MODULE_VAR,
+  WIR_STORE_MODULE_VAR,
+  // dst <- field (u8 at [operand]) of the instance in src ; and store.
+  WIR_LOAD_FIELD,
+  WIR_STORE_FIELD,
+  // goto [target]
+  WIR_JUMP,
+  // if src is falsy / truthy, goto [target]
+  WIR_JUMP_IF_FALSY,
+  WIR_JUMP_IF_TRUTHY,
+  // Calls the method whose symbol is the u16 at [operand]. Receiver and
+  // arguments are slots [base, base + argc). The result goes in [base].
+  WIR_CALL,
+  // Same, looked up in the class held in constant [index].
+  WIR_SUPER,
+  // Closes upvalues for slots [src] and above.
+  WIR_CLOSE_UPVALUE,
+  // Returns src.
+  WIR_RETURN,
+  // Slot 0 <- new instance of the class in slot 0.
+  WIR_CONSTRUCT,
+  WIR_FOREIGN_CONSTRUCT,
+  // dst <- closure over the function in constant [index]; the upvalue
+  // descriptors follow the bytecode at [operand].
+  WIR_CLOSURE,
+  // Class definition helpers. They work on the top of the stack, which the
+  // backend syncs to [depth] first.
+  WIR_CLASS,          // [index] = number of fields
+  WIR_FOREIGN_CLASS,
+  WIR_END_CLASS,
+  WIR_METHOD,         // [index] = 1 for static; symbol is the u16 at [operand]
+  // dst <- null, and records the module as the last one finished.
+  WIR_END_MODULE,
+  // dst <- the module named by constant [index]; runs its body if needed.
+  WIR_IMPORT_MODULE,
+  // dst <- variable named by constant [index] from the last imported module.
+  WIR_IMPORT_VARIABLE,
+  // Hands the frame to the interpreter at this instruction.
+  WIR_INTERPRET,
+  // Only changes the stack depth (POP), or is never reached (END).
+  WIR_NOP
+} WirOpcode;
+
+typedef struct
+{
+  WirOpcode op;
+
+  // The bytecode instruction this came from, and the one after it.
+  int offset;
+  int next;
+  int line;
+
+  // Stack depth before the instruction. Helpers that look at the stack, and
+  // anything that can allocate, sync fiber->stackTop to this first.
+  int depth;
+
+  int dst;
+  int src;
+  int base;
+  int argc;
+  int index;
+  int operand;
+  int target;
+
+  // Something jumps here, so the backend needs a label.
+  bool isTarget;
+  // Native code can be entered here (start, after a call that can change
+  // frames, debug line points). The backend needs a label and an entry.
+  bool isResume;
+  // The debugger's line hook runs before this instruction.
+  bool isLinePoint;
+} WirInst;
+
+typedef struct
+{
+  ObjFn* fn;
+  WirInst* insts;
+  int count;
+  int capacity;
+
+  // NULL when lowering worked. Otherwise why the function can't be compiled;
+  // it then runs interpreted.
+  const char* error;
+} WirFunction;
+
+typedef struct
+{
+  // Emit line-hook checks so the debugger can stop in native code.
+  bool debugHooks;
+} WirOptions;
+
+// Lowers [fn]. Check [result->error] before using it.
+void wirLower(ObjFn* fn, const WirOptions* options, WirFunction* result);
+void wirFree(WirFunction* function);
+
+const char* wirOpcodeName(WirOpcode op);
+
+#endif

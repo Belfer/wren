@@ -8,6 +8,7 @@
 #include "wren_debug.h"
 #include "wren_primitive.h"
 #include "wren_vm.h"
+#include "wren_aot.h"
 
 #if WREN_OPT_META
   #include "wren_opt_meta.h"
@@ -121,6 +122,13 @@ void wrenFreeVM(WrenVM* vm)
   ASSERT(vm->handles == NULL, "All handles have not been released.");
 
   wrenSymbolTableClear(vm, &vm->methodNames);
+
+#if WREN_AOT
+  if (vm->aotModules != NULL)
+  {
+    vm->config.reallocateFn((void*)vm->aotModules, 0, vm->config.userData);
+  }
+#endif
 
   DEALLOCATE(vm, vm);
 }
@@ -493,6 +501,10 @@ static ObjClosure* compileInModule(WrenVM* vm, Value name, const char* source,
     // TODO: Should we still store the module even if it didn't compile?
     return NULL;
   }
+
+#if WREN_AOT
+  wrenAotAttach(vm, fn, source);
+#endif
 
   // Functions are always wrapped in closures.
   wrenPushRoot(vm, (Obj*)fn);
@@ -914,15 +926,30 @@ static WrenInterpretResult runInterpreter(WrenVM* vm, register ObjFiber* fiber)
   // into the current one.
   #define STORE_FRAME() frame->ip = ip
 
-  // Use this after a CallFrame has been pushed or popped to refresh the local
-  // variables.
-  #define LOAD_FRAME()                                                         \
+  // Refreshes the local variables from the fiber's top frame.
+  #define LOAD_FRAME_ONLY()                                                    \
       do                                                                       \
       {                                                                        \
         frame = &fiber->frames[fiber->numFrames - 1];                          \
         stackStart = frame->stackStart;                                        \
         ip = frame->ip;                                                        \
         fn = frame->closure->fn;                                               \
+      } while (false)
+
+  // Hands the frame to its ahead-of-time compiled code, if it has some.
+  #if WREN_AOT
+    #define AOT_CHECK() do { if (fn->aot != NULL) goto aotEnter; } while (false)
+  #else
+    #define AOT_CHECK() do { } while (false)
+  #endif
+
+  // Use this after a CallFrame has been pushed or popped to refresh the local
+  // variables.
+  #define LOAD_FRAME()                                                         \
+      do                                                                       \
+      {                                                                        \
+        LOAD_FRAME_ONLY();                                                     \
+        AOT_CHECK();                                                           \
       } while (false)
 
   // Terminates the current fiber with error string [error]. If another calling
@@ -1002,12 +1029,14 @@ static WrenInterpretResult runInterpreter(WrenVM* vm, register ObjFiber* fiber)
 
   #endif
 
-  LOAD_FRAME();
+  LOAD_FRAME_ONLY();
 
   Code instruction;
 
   // Resuming at an error the debugger stopped on: finish it now
   if (resuming && vm->debugErrorPending) RUNTIME_ERROR();
+
+  AOT_CHECK();
 
   INTERPRET_LOOP
   {
@@ -1468,6 +1497,46 @@ static WrenInterpretResult runInterpreter(WrenVM* vm, register ObjFiber* fiber)
       // the compiler generated wrong code.
       UNREACHABLE();
   }
+
+#if WREN_AOT
+  // Runs the top frame's native code, then does what it asks.
+aotEnter:
+  {
+    vm->aotStats.nativeEntries++;
+    int status = fn->aot->entry(vm, fiber, frame);
+    switch (status)
+    {
+      case WREN_AOT_FRAME:
+        fiber = vm->fiber;
+        if (fiber == NULL) return WREN_RESULT_SUCCESS;
+        if (wrenHasError(fiber))
+        {
+          LOAD_FRAME_ONLY();
+          RUNTIME_ERROR();
+        }
+        LOAD_FRAME();
+        DISPATCH();
+
+      case WREN_AOT_ERROR:
+        LOAD_FRAME_ONLY();
+        RUNTIME_ERROR();
+
+      case WREN_AOT_INTERPRET:
+        LOAD_FRAME_ONLY();
+        vm->aotStats.interpreterFallbacks++;
+        vm->aotFallbackOps[*ip]++;
+        DISPATCH();
+
+      case WREN_AOT_SUSPEND:
+        vm->debugFiber = fiber;
+        return WREN_RESULT_SUSPENDED;
+
+      case WREN_AOT_DONE:
+        return WREN_RESULT_SUCCESS;
+    }
+    UNREACHABLE();
+  }
+#endif
 
   // We should only exit this function from an explicit return from CODE_RETURN
   // or a runtime error.
@@ -2095,3 +2164,166 @@ void wrenSetUserData(WrenVM* vm, void* userData)
 {
 	vm->config.userData = userData;
 }
+
+// Ahead-of-time compiled code -------------------------------------------------
+//
+// Helpers called from native code. Each does what the matching instruction in
+// runInterpreter does. See wren_aot.h.
+
+#if WREN_AOT
+
+int wrenAotCall(WrenVM* vm, ObjFiber* fiber, Value* args, int numArgs,
+                int symbol, ObjClass* classObj)
+{
+  if (classObj == NULL) classObj = wrenGetClassInline(vm, args[0]);
+
+  Method* method;
+  if (symbol >= classObj->methods.count ||
+      (method = &classObj->methods.data[symbol])->type == METHOD_NONE)
+  {
+    methodNotFound(vm, classObj, symbol);
+    return WREN_AOT_ERROR;
+  }
+
+  switch (method->type)
+  {
+    case METHOD_PRIMITIVE:
+      if (method->as.primitive(vm, args))
+      {
+        // The result is now in the first arg slot.
+        fiber->stackTop -= numArgs - 1;
+        return WREN_AOT_CONTINUE;
+      }
+      // An error, fiber switch, or call frame change occurred.
+      return WREN_AOT_FRAME;
+
+    case METHOD_FUNCTION_CALL:
+      if (!checkArity(vm, args[0], numArgs)) return WREN_AOT_ERROR;
+      method->as.primitive(vm, args);
+      return WREN_AOT_FRAME;
+
+    case METHOD_FOREIGN:
+      callForeign(vm, fiber, method->as.foreign, numArgs);
+      if (wrenHasError(fiber)) return WREN_AOT_ERROR;
+      return WREN_AOT_CONTINUE;
+
+    case METHOD_BLOCK:
+      wrenCallFunction(vm, fiber, (ObjClosure*)method->as.closure, numArgs);
+      return WREN_AOT_FRAME;
+
+    case METHOD_NONE:
+      UNREACHABLE();
+      break;
+  }
+
+  return WREN_AOT_ERROR;
+}
+
+int wrenAotReturn(WrenVM* vm, ObjFiber* fiber, Value result)
+{
+  Value* stackStart = fiber->frames[fiber->numFrames - 1].stackStart;
+  fiber->numFrames--;
+
+  // Close any upvalues still in scope.
+  closeUpvalues(fiber, stackStart);
+
+  // If the fiber is complete, end it.
+  if (fiber->numFrames == 0)
+  {
+    // See if there's another fiber to return to. If not, we're done.
+    if (fiber->caller == NULL)
+    {
+      // Store the final result value at the beginning of the stack so the
+      // C API can get it.
+      fiber->stack[0] = result;
+      fiber->stackTop = fiber->stack + 1;
+      return WREN_AOT_DONE;
+    }
+
+    ObjFiber* resumingFiber = fiber->caller;
+    fiber->caller = NULL;
+    vm->fiber = resumingFiber;
+
+    // Store the result in the resuming fiber.
+    resumingFiber->stackTop[-1] = result;
+  }
+  else
+  {
+    // Store the result of the block in the first slot, which is where the
+    // caller expects it, and discard the frame's other slots.
+    stackStart[0] = result;
+    fiber->stackTop = stackStart + 1;
+  }
+
+  return WREN_AOT_FRAME;
+}
+
+void wrenAotMakeClosure(WrenVM* vm, ObjFiber* fiber, CallFrame* frame,
+                        Value* slot, ObjFn* function,
+                        const uint8_t* upvalueOperands)
+{
+  // Store the closure on the stack before creating upvalues so that it
+  // doesn't get collected.
+  ObjClosure* closure = wrenNewClosure(vm, function);
+  *slot = OBJ_VAL(closure);
+  fiber->stackTop = slot + 1;
+
+  for (int i = 0; i < function->numUpvalues; i++)
+  {
+    uint8_t isLocal = upvalueOperands[i * 2];
+    uint8_t index = upvalueOperands[i * 2 + 1];
+    if (isLocal)
+    {
+      closure->upvalues[i] = captureUpvalue(vm, fiber,
+                                            frame->stackStart + index);
+    }
+    else
+    {
+      closure->upvalues[i] = frame->closure->upvalues[index];
+    }
+  }
+}
+
+void wrenAotCloseUpvalues(ObjFiber* fiber, Value* last)
+{
+  closeUpvalues(fiber, last);
+}
+
+void wrenAotForeignConstruct(WrenVM* vm, ObjFiber* fiber, Value* stackStart)
+{
+  createForeign(vm, fiber, stackStart);
+}
+
+void wrenAotCreateClass(WrenVM* vm, int numFields, ObjModule* module)
+{
+  createClass(vm, numFields, module);
+}
+
+void wrenAotEndClass(WrenVM* vm)
+{
+  endClass(vm);
+}
+
+void wrenAotBindMethod(WrenVM* vm, bool isStatic, int symbol,
+                       ObjModule* module, ObjClass* classObj, Value method)
+{
+  bindMethod(vm, isStatic ? CODE_METHOD_STATIC : CODE_METHOD_INSTANCE, symbol,
+             module, classObj, method);
+}
+
+Value wrenAotImportModule(WrenVM* vm, Value name)
+{
+  return importModule(vm, name);
+}
+
+Value wrenAotGetModuleVariable(WrenVM* vm, ObjModule* module, Value name)
+{
+  return getModuleVariable(vm, module, name);
+}
+
+bool wrenAotLineHook(WrenVM* vm, ObjFiber* fiber, ObjFn* fn, uint8_t* ip)
+{
+  return debugLineHook(vm, fiber, fn, ip);
+}
+
+#endif // WREN_AOT

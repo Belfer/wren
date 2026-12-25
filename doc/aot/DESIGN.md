@@ -1,6 +1,7 @@
 # Wren AOT compiler: design
 
-Status: draft for review. Branch `aot`, based on `debugger-hooks` (f2e6a12f).
+Status: design agreed; milestone 1 done (see section 11). Branch `aot`, based
+on `debugger-hooks` (f2e6a12f).
 
 ## 1. Summary
 
@@ -138,7 +139,10 @@ Native code never bakes them in. It reads the symbol operand from the
 function's own bytecode at run time (`code[off+1..2]`). Later, this can be
 cached in a per-function link table filled at attach time. Constants are read
 from `fn->constants` (indices are stable for a given function), and module
-variables from `fn->module->variables` through the bytecode operand.
+variables from `fn->module->variables` through the bytecode operand. Field
+indices are read from the bytecode too: when a method is bound to a subclass,
+`wrenBindMethodCode` patches them in place to skip the inherited fields, after
+native code has already been attached.
 
 Later milestones add inline fast paths, for example `Num + Num` without a
 method lookup. That is safe because built-in classes cannot be reopened, so
@@ -332,3 +336,92 @@ everything runs interpreted.
    feature.
 3. Are the small VM changes in section 5 acceptable on the `aot` branch? They
    are behind `WREN_AOT`, and `debugger-hooks` stays as it is.
+
+## 11. Milestone 1: status and how to use it
+
+### What is in the branch
+
+- `src/vm/wren_aot.h`, `src/vm/wren_aot.c`: registration, attach, hashing and
+  the `WREN_AOT_*` building blocks for generated C. `WREN_AOT` (default 1 in
+  `wren_common.h`) turns all of it off; with it off the VM builds and passes
+  the suite as before.
+- `src/vm/wren_vm.c`: the `LOAD_FRAME` check and the `aotEnter` block in
+  `runInterpreter`, the attach call in `compileInModule`, and the `wrenAot*`
+  helpers that native code calls (wrappers around the interpreter's own static
+  functions).
+- `src/aot/`: the front half (`wren_aot_ir.c`: decode, stack-depth analysis,
+  WIR), the C backend (`wren_aot_c.c`) and the tool (`wren_aot_main.c`).
+- Build: `wren_aot` and `wren_test_aot` projects in `premake5.lua` and the
+  regenerated `projects/vs2019` files. `wren_test_aot` runs `wren_aot` over
+  `test/` as a pre-build step, into `build/aot_test/` (ignored by git).
+- `util/aot_coverage.py`: runs every test through `wren_test_aot` with
+  `WREN_AOT_STATS=1` and checks that native code ran, with no fallbacks or
+  rejected modules.
+
+The C backend already handles every opcode natively, more than the plan above
+asked of milestone 1: in C each one is a few lines over an existing runtime
+function, so it was cheaper to do them all now than to test the fallback paths
+one by one. The `AOT_INTERPRET` fallback stays for functions the analyser
+refuses and for unknown resume points.
+
+### Results (Windows 10, VS 2022, x64 Release)
+
+- `python util/test.py`: 866 of 866 pass (interpreter, as before).
+- `python util/test.py --suffix=_aot`: 866 of 866 pass, Release and Debug
+  (asserts on).
+- `python util/aot_coverage.py`: 2601 functions in 738 modules compiled, none
+  refused. Every test that compiles ran native code: 770,259 native entries,
+  0 interpreter fallbacks, 0 rejected modules. The 160 tests that never
+  entered native code are the compile-error tests, which `wren_aot` skips.
+- GC stress (`WREN_DEBUG_GC_STRESS 1`): the AOT build fails the same tests as
+  an untouched `debugger-hooks` build. Both crash in class attributes during
+  compile and in `test/api/call_calls_foreign.wren` (about 1 run in 10). These
+  are existing VM issues, not AOT ones.
+- Speed is roughly the interpreter's (for example `for` 143 ms vs 172 ms,
+  `fib` 310 vs 310, `method_call` 230 vs 200). Milestone 1 routes every call
+  through the generic helper and every Wren-to-Wren call through the loop.
+  Speed is milestone 2 and 5 work.
+
+### Things the bytecode taught us
+
+- `maxSlots` does not count a function's parameters (`wrenCallFunction` adds
+  room beyond the arguments already pushed), so the analyser's depth limit is
+  `maxSlots` plus the entry depth.
+- Methods don't store their arity. The entry depth comes from the debug locals
+  that start at offset 0 (the parameters), from `fn->arity` for `Fn` bodies,
+  and from the `CALL_n` in the compiler's constructor stubs
+  (`CONSTRUCT; CALL_n; RETURN`), which have no locals.
+- Stack depth has to come from control flow, not a linear walk: the compiler's
+  own count is a linear over-estimate (for example across `?:`).
+
+### Not done yet
+
+- The `--debug-hooks` line checks are generated but not yet tested against a
+  host that sets breakpoints (milestone 2, with a test host or ImWren).
+- No `Num` fast paths, inline caches or direct native-to-native calls.
+- Only the C backend exists. x64 is milestone 3.
+
+### Using it in a host
+
+```
+wren_aot -o build/my_scripts --table myScripts scripts/main.wren scripts/util.wren
+```
+
+Add `build/my_scripts.c` to the host build, with `src/vm` and `src/include` on
+the include path, and register the modules before running any code:
+
+```c
+extern const WrenAotModule* const myScripts[];
+extern const int myScriptsCount;
+for (int i = 0; i < myScriptsCount; i++) wrenAotRegister(vm, myScripts[i]);
+```
+
+Modules still load through `loadModuleFn` as usual. A module whose source
+differs from what `wren_aot` compiled just runs interpreted.
+
+To run the test suite through native code:
+
+```
+python util/test.py --suffix=_aot
+python util/aot_coverage.py
+```

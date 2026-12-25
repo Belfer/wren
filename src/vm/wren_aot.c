@@ -1,0 +1,281 @@
+#include <string.h>
+
+#include "wren.h"
+#include "wren_aot.h"
+
+#if WREN_AOT
+
+#include "wren_vm.h"
+
+// Instructions ----------------------------------------------------------------
+
+int wrenAotInstructionSize(ObjFn* fn, int ip)
+{
+  const uint8_t* code = fn->code.data;
+  Code instruction = (Code)code[ip];
+
+  if (instruction >= CODE_CALL_0 && instruction <= CODE_CALL_16) return 3;
+  if (instruction >= CODE_SUPER_0 && instruction <= CODE_SUPER_16) return 5;
+
+  switch (instruction)
+  {
+    case CODE_LOAD_LOCAL:
+    case CODE_STORE_LOCAL:
+    case CODE_LOAD_UPVALUE:
+    case CODE_STORE_UPVALUE:
+    case CODE_LOAD_FIELD_THIS:
+    case CODE_STORE_FIELD_THIS:
+    case CODE_LOAD_FIELD:
+    case CODE_STORE_FIELD:
+    case CODE_CLASS:
+      return 2;
+
+    case CODE_CONSTANT:
+    case CODE_LOAD_MODULE_VAR:
+    case CODE_STORE_MODULE_VAR:
+    case CODE_JUMP:
+    case CODE_LOOP:
+    case CODE_JUMP_IF:
+    case CODE_AND:
+    case CODE_OR:
+    case CODE_METHOD_INSTANCE:
+    case CODE_METHOD_STATIC:
+    case CODE_IMPORT_MODULE:
+    case CODE_IMPORT_VARIABLE:
+      return 3;
+
+    case CODE_CLOSURE:
+    {
+      int constant = (code[ip + 1] << 8) | code[ip + 2];
+      ObjFn* loaded = AS_FN(fn->constants.data[constant]);
+      return 3 + loaded->numUpvalues * 2;
+    }
+
+    default:
+      return 1;
+  }
+}
+
+// Hashing ----------------------------------------------------------------------
+
+#define FNV_OFFSET 14695981039346656037ULL
+#define FNV_PRIME  1099511628211ULL
+
+static unsigned long long hashBytes(unsigned long long hash,
+                                    const void* data, size_t length)
+{
+  const uint8_t* bytes = (const uint8_t*)data;
+  for (size_t i = 0; i < length; i++)
+  {
+    hash ^= bytes[i];
+    hash *= FNV_PRIME;
+  }
+  return hash;
+}
+
+static unsigned long long hashInt(unsigned long long hash, int value)
+{
+  uint32_t v = (uint32_t)value;
+  return hashBytes(hash, &v, sizeof(v));
+}
+
+unsigned long long wrenAotHashSource(const char* source, int length)
+{
+  return hashBytes(FNV_OFFSET, source, (size_t)length);
+}
+
+// True if the 2 bytes after [instruction] differ between VMs: method symbols
+// and module variable indices.
+static bool hasVmSpecificOperand(Code instruction)
+{
+  if (instruction >= CODE_CALL_0 && instruction <= CODE_CALL_16) return true;
+  if (instruction >= CODE_SUPER_0 && instruction <= CODE_SUPER_16) return true;
+  return instruction == CODE_LOAD_MODULE_VAR ||
+         instruction == CODE_STORE_MODULE_VAR ||
+         instruction == CODE_METHOD_INSTANCE ||
+         instruction == CODE_METHOD_STATIC;
+}
+
+unsigned long long wrenAotHashFn(ObjFn* fn)
+{
+  unsigned long long hash = FNV_OFFSET;
+  hash = hashInt(hash, fn->code.count);
+  hash = hashInt(hash, fn->maxSlots);
+  hash = hashInt(hash, fn->numUpvalues);
+  hash = hashInt(hash, fn->arity);
+  hash = hashInt(hash, fn->constants.count);
+
+  const uint8_t* code = fn->code.data;
+  int ip = 0;
+  while (ip < fn->code.count)
+  {
+    Code instruction = (Code)code[ip];
+    int size = wrenAotInstructionSize(fn, ip);
+    if (ip + size > fn->code.count) size = fn->code.count - ip;
+
+    if (hasVmSpecificOperand(instruction))
+    {
+      hash = hashBytes(hash, &code[ip], 1);
+      if (size > 3) hash = hashBytes(hash, &code[ip + 3], (size_t)size - 3);
+    }
+    else
+    {
+      hash = hashBytes(hash, &code[ip], (size_t)size);
+    }
+
+    if (instruction == CODE_END) break;
+    ip += size;
+  }
+
+  for (int i = 0; i < fn->constants.count; i++)
+  {
+    Value constant = fn->constants.data[i];
+    if (IS_NUM(constant))
+    {
+      double number = AS_NUM(constant);
+      hash = hashInt(hash, 1);
+      hash = hashBytes(hash, &number, sizeof(number));
+    }
+    else if (IS_STRING(constant))
+    {
+      ObjString* string = AS_STRING(constant);
+      hash = hashInt(hash, 2);
+      hash = hashBytes(hash, string->value, string->length);
+    }
+    else if (IS_OBJ(constant))
+    {
+      hash = hashInt(hash, 3 + (int)AS_OBJ(constant)->type);
+    }
+    else
+    {
+      hash = hashInt(hash, IS_NULL(constant) ? 100 :
+                           IS_FALSE(constant) ? 101 :
+                           IS_BOOL(constant) ? 102 : 103);
+    }
+  }
+
+  return hash;
+}
+
+int wrenAotCollectFunctions(ObjFn* fn, ObjFn** out, int capacity)
+{
+  int count = 0;
+  if (count < capacity) out[count] = fn;
+  count++;
+
+  for (int i = 0; i < fn->constants.count; i++)
+  {
+    Value constant = fn->constants.data[i];
+    if (!IS_FN(constant)) continue;
+    int remaining = capacity > count ? capacity - count : 0;
+    count += wrenAotCollectFunctions(AS_FN(constant),
+                                     remaining > 0 ? out + count : NULL,
+                                     remaining);
+  }
+
+  return count;
+}
+
+// Attaching ---------------------------------------------------------------------
+
+// Walks [fn] and its nested functions in wrenAotCollectFunctions() order.
+// Checks each against [module]'s records, and attaches them when [attach] is
+// true. Returns false on the first mismatch.
+static bool walkModule(ObjFn* fn, const WrenAotModule* module, int* index,
+                       bool attach)
+{
+  if (*index >= module->numFunctions) return false;
+  const WrenAotFunction* record = &module->functions[*index];
+  (*index)++;
+
+  if (attach)
+  {
+    fn->aot = record->entry != NULL ? record : NULL;
+  }
+  else if (record->entry != NULL && record->shapeHash != wrenAotHashFn(fn))
+  {
+    return false;
+  }
+
+  for (int i = 0; i < fn->constants.count; i++)
+  {
+    Value constant = fn->constants.data[i];
+    if (IS_FN(constant) && !walkModule(AS_FN(constant), module, index, attach))
+    {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+void wrenAotAttach(WrenVM* vm, ObjFn* fn, const char* source)
+{
+  if (vm->aotModuleCount == 0 || source == NULL) return;
+
+  int length = (int)strlen(source);
+  unsigned long long hash = wrenAotHashSource(source, length);
+
+  for (int i = 0; i < vm->aotModuleCount; i++)
+  {
+    const WrenAotModule* module = vm->aotModules[i];
+    if (module->sourceHash != hash || module->sourceLength != length) continue;
+
+    int index = 0;
+    if (!walkModule(fn, module, &index, false) ||
+        index != module->numFunctions)
+    {
+      vm->aotStats.modulesRejected++;
+      continue;
+    }
+
+    index = 0;
+    walkModule(fn, module, &index, true);
+
+    vm->aotStats.modulesAttached++;
+    for (int f = 0; f < module->numFunctions; f++)
+    {
+      if (module->functions[f].entry != NULL) vm->aotStats.functionsAttached++;
+    }
+    return;
+  }
+}
+
+#endif // WREN_AOT
+
+// Public API ---------------------------------------------------------------------
+//
+// Defined even when WREN_AOT is off, so hosts link either way.
+
+void wrenAotRegister(WrenVM* vm, const WrenAotModule* module)
+{
+#if WREN_AOT
+  if (module == NULL || module->abiVersion != WREN_AOT_ABI_VERSION) return;
+
+  if (vm->aotModuleCount == vm->aotModuleCapacity)
+  {
+    int capacity = vm->aotModuleCapacity == 0 ? 16 : vm->aotModuleCapacity * 2;
+    // Registration happens before any code runs, so a GC here is harmless,
+    // but use the raw allocator anyway so this never triggers one.
+    vm->aotModules = (const WrenAotModule**)vm->config.reallocateFn(
+        (void*)vm->aotModules, sizeof(WrenAotModule*) * capacity,
+        vm->config.userData);
+    vm->aotModuleCapacity = capacity;
+  }
+
+  vm->aotModules[vm->aotModuleCount++] = module;
+#else
+  (void)vm;
+  (void)module;
+#endif
+}
+
+void wrenAotGetStats(WrenVM* vm, WrenAotStats* stats)
+{
+#if WREN_AOT
+  *stats = vm->aotStats;
+#else
+  (void)vm;
+  memset(stats, 0, sizeof(*stats));
+#endif
+}
