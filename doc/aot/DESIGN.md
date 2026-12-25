@@ -602,9 +602,10 @@ The x64 backend now targets System V (Linux) as well as Windows:
   GitHub workflow runs, now runs the AOT suites and coverage for both
   backends on Linux, in Debug and Release.
 
-### How it was tested without Linux
+### How it was tested
 
-This machine has no Linux toolchain, so testing was in three parts:
+The development machine has no Linux toolchain, so testing was in three
+parts. The first two ran on Windows:
 
 1. **System V code on Windows.** The hidden target `--backend
    x64-sysv-test` emits exactly the System V function bodies, plus thunks
@@ -623,8 +624,14 @@ This machine has no Linux toolchain, so testing was in three parts:
    rel32 of a `call` to a helper, and a full decode of `.eh_frame`. It
    checks that each of the 2,608 FDEs covers its function and that the CFA
    at each prologue step matches the instruction bytes. It finds no errors.
-3. **Linux itself:** linking with GNU ld, running the suite, and gcc
-   compiling the C backend's output. This happens in CI and has not run yet.
+3. **Linux itself** (Ubuntu 24.04, gcc 13.3, GNU ld, on a machine on the
+   local network; see the results below).
+
+The first Linux build found one problem, in the build rather than the code.
+gmake checks that a source file exists before any pre-build step runs, so
+the generated `build/aot_*/aot_tests*.c` failed with "No rule to make
+target". premake's `makesettings` now adds rules that make those files (and
+the x64 object, which is also a link dependency) depend on `prebuild`.
 
 ### Results (Windows 10, VS 2022)
 
@@ -633,5 +640,31 @@ This machine has no Linux toolchain, so testing was in three parts:
   rejected, 18 intended fallbacks.
 - C backend on the `64bit-no-nan-tagging` platform (which CI also builds):
   867/867, coverage unchanged.
-- Linux: pending the first CI run. The workflow runs on pushes and pull
-  requests to `main`, or by hand (`workflow_dispatch`) on any branch.
+- Linux, Release and Debug: 867/867 on the interpreter, the C backend
+  (`_aot`, compiled by gcc) and the System V x64 backend (`_aot_x64`).
+  Coverage for both backends is identical to Windows: 2,525 functions
+  attached, 0 rejected, 18 intended fallbacks.
+- Unwinding: a gdb backtrace from inside `wrenAotCall` passes through the
+  native frame into `runInterpreter` and `main`, with the right arguments.
+  Native code has no frame pointer, so gdb can only do this with the
+  `.eh_frame` FDEs.
+- GC stress on Linux: the plain interpreter fails 15 tests (Windows: 8).
+  The x64 runner fails 141, but none of them because of native code: most
+  are compile-error tests that never run any. The cause is an existing
+  use-after-free in the VM under `WREN_DEBUG_GC_STRESS`, which shows or not
+  depending on heap layout. The x64 runner's only difference before those
+  crashes is growing one pointer array at registration. Adding that same
+  `realloc` sequence to the plain interpreter's `main` makes it fail the
+  same 141 tests, by name. A gdb watchpoint shows the GC blackening a
+  "class" whose memory malloc has already reused for a string, during
+  core-module bootstrap and module compilation. That bug belongs in the VM,
+  not here.
+- Speed on Linux, ms, best of 3 (interpreter / C via gcc / x64), on a
+  noisy i7-6700HQ: `fib` 290 / 172 / 205, `string_equals` 290 / 175 / 172,
+  `delta_blue` 186 / 148 / 175, `for` 111 / 69 / 72, `binary_trees` 303 /
+  243 / 236, `map_numeric` 1381 / 1286 / 1281, `method_call` 148 / 161 /
+  161. gcc's code beats the x64 backend on `fib` and `delta_blue` by more
+  than MSVC's does. Keeping values in registers (milestone 5) is the
+  obvious next step.
+- The workflow runs `.travis.sh` on pushes and pull requests to `main`, or
+  by hand (`workflow_dispatch`) on any branch. It has not run on GitHub yet.

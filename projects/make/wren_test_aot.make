@@ -24,6 +24,10 @@ FORCE_INCLUDE +=
 ALL_CPPFLAGS += $(CPPFLAGS) -MMD -MP $(DEFINES) $(INCLUDES)
 ALL_RESFLAGS += $(RESFLAGS) $(DEFINES) $(INCLUDES)
 LINKCMD = $(CC) -o "$@" $(OBJECTS) $(RESOURCES) $(ALL_LDFLAGS) $(LIBS)
+.DEFAULT_GOAL := all
+$(addprefix ../../build/aot_test/,aot_tests.c $(foreach n,0 1 2 3 4 5 6 7,aot_tests_$(n).c)): prebuild
+	@:
+
 define PRELINKCMDS
 endef
 define POSTBUILDCMDS

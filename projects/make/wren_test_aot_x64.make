@@ -24,6 +24,11 @@ FORCE_INCLUDE +=
 ALL_CPPFLAGS += $(CPPFLAGS) -MMD -MP $(DEFINES) $(INCLUDES)
 ALL_RESFLAGS += $(RESFLAGS) $(DEFINES) $(INCLUDES)
 LINKCMD = $(CC) -o "$@" $(OBJECTS) $(RESOURCES) $(ALL_LDFLAGS) $(LIBS)
+.DEFAULT_GOAL := all
+LDDEPS += ../../build/aot_x64/aot_tests.o
+../../build/aot_x64/aot_tests.c ../../build/aot_x64/aot_tests.o: prebuild
+	@:
+
 define PRELINKCMDS
 endef
 define POSTBUILDCMDS

@@ -173,6 +173,13 @@ project "wren_test_aot"
     "../../src/vm"
   }
 
+  -- make has no rule for the generated files: they come from prebuild.
+  makesettings {
+    ".DEFAULT_GOAL := all",
+    "$(addprefix ../../build/aot_test/,aot_tests.c $(foreach n,0 1 2 3 4 5 6 7,aot_tests_$(n).c)): prebuild",
+    "\t@:"
+  }
+
   prebuildcommands {
     "{MKDIR} \"%{wks.location}/../../build/aot_test\"",
     "\"%{wks.location}/../../bin/wren_aot%{cfg.buildcfg == 'Debug' and '_d' or ''}\" --split 8 --table wrenAotTestModules -o \"%{wks.location}/../../build/aot_test/aot_tests\" --dir \"%{wks.location}/../../test\""
@@ -214,6 +221,15 @@ project "wren_test_aot_x64"
   }
 
   linkoptions { "\"%{wks.location}/../../build/aot_x64/" .. aotObject .. "\"" }
+
+  -- make has no rule for the generated files: they come from prebuild. The
+  -- object is a link dependency so a new one relinks.
+  makesettings {
+    ".DEFAULT_GOAL := all",
+    "LDDEPS += ../../build/aot_x64/" .. aotObject,
+    "../../build/aot_x64/aot_tests.c ../../build/aot_x64/" .. aotObject .. ": prebuild",
+    "\t@:"
+  }
 
   prebuildcommands {
     "{MKDIR} \"%{wks.location}/../../build/aot_x64\"",
