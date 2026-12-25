@@ -2316,6 +2316,19 @@ Value wrenAotImportModule(WrenVM* vm, Value name)
   return importModule(vm, name);
 }
 
+int wrenAotFinishImport(WrenVM* vm, ObjFiber* fiber, Value* slot)
+{
+  if (IS_CLOSURE(*slot))
+  {
+    fiber->stackTop = slot + 1;
+    wrenCallFunction(vm, fiber, AS_CLOSURE(*slot), 1);
+    return WREN_AOT_FRAME;
+  }
+
+  vm->lastModule = AS_MODULE(*slot);
+  return WREN_AOT_CONTINUE;
+}
+
 Value wrenAotGetModuleVariable(WrenVM* vm, ObjModule* module, Value name)
 {
   return getModuleVariable(vm, module, name);

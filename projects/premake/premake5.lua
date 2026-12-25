@@ -177,3 +177,44 @@ project "wren_test_aot"
     "{MKDIR} \"%{wks.location}/../../build/aot_test\"",
     "\"%{wks.location}/../../bin/wren_aot%{cfg.buildcfg == 'Debug' and '_d' or ''}\" --split 8 --table wrenAotTestModules -o \"%{wks.location}/../../build/aot_test/aot_tests\" --dir \"%{wks.location}/../../test\""
   }
+
+-- The test runner with the test suite compiled by the x64 backend: machine
+-- code in build/aot_x64/aot_tests.obj, glue in aot_tests.c. Windows x64 only
+-- for now, and the code assumes NaN tagging.
+if os.target() == "windows" then
+project "wren_test_aot_x64"
+  kind "ConsoleApp"
+  language "C"
+  cdialect "C99"
+  targetdir "../../bin"
+  targetname "wren_test_aot_x64"
+  removeplatforms { "32bit", "64bit-no-nan-tagging" }
+  dependson { "wren", "wren_aot" }
+  links { "wren" }
+  defines { "WREN_AOT_TEST" }
+
+  filter "configurations:Debug"
+    targetsuffix "_d"
+  filter {}
+
+  files {
+    "../../test/main.c",
+    "../../test/test.c",
+    "../../test/test.h",
+    "../../test/api/*.c",
+    "../../test/api/*.h",
+    "../../build/aot_x64/aot_tests.c"
+  }
+
+  includedirs {
+    "../../src/include",
+    "../../src/vm"
+  }
+
+  linkoptions { "\"%{wks.location}/../../build/aot_x64/aot_tests.obj\"" }
+
+  prebuildcommands {
+    "{MKDIR} \"%{wks.location}/../../build/aot_x64\"",
+    "\"%{wks.location}/../../bin/wren_aot%{cfg.buildcfg == 'Debug' and '_d' or ''}\" --backend x64 --table wrenAotTestModules -o \"%{wks.location}/../../build/aot_x64/aot_tests\" --dir \"%{wks.location}/../../test\""
+  }
+end

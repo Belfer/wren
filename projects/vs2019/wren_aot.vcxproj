@@ -258,11 +258,15 @@
     <ClInclude Include="..\..\src\aot\wren_aot_buffer.h" />
     <ClInclude Include="..\..\src\aot\wren_aot_c.h" />
     <ClInclude Include="..\..\src\aot\wren_aot_ir.h" />
+    <ClInclude Include="..\..\src\aot\wren_aot_obj.h" />
+    <ClInclude Include="..\..\src\aot\wren_aot_x64.h" />
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="..\..\src\aot\wren_aot_c.c" />
     <ClCompile Include="..\..\src\aot\wren_aot_ir.c" />
     <ClCompile Include="..\..\src\aot\wren_aot_main.c" />
+    <ClCompile Include="..\..\src\aot\wren_aot_obj.c" />
+    <ClCompile Include="..\..\src\aot\wren_aot_x64.c" />
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="wren.vcxproj">

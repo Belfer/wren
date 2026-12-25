@@ -23,6 +23,8 @@
 #include "wren_aot_buffer.h"
 #include "wren_aot_c.h"
 #include "wren_aot_ir.h"
+#include "wren_aot_obj.h"
+#include "wren_aot_x64.h"
 #include "wren_vm.h"
 
 typedef struct
@@ -32,6 +34,7 @@ typedef struct
   int split;
   bool verbose;
   bool dumpWir;
+  bool x64;   // --backend x64: machine code in <output>.obj, glue in <output>.c
 
   char** inputs;
   int inputCount;
@@ -56,6 +59,7 @@ static void usage(void)
     "  --split <n>       Spread the native code over n extra files.\n"
     "  --table <name>    Name of the module table (default: wrenAotModules).\n"
     "  --dir <path>      Compile every .wren file under <path>.\n"
+    "  --backend <b>     c (default) or x64 (Windows x64 COFF in <path>.obj).\n"
     "  --dump-wir        Print the WIR of every function to stdout.\n"
     "  --verbose         Report functions that could not be compiled.\n");
 }
@@ -200,7 +204,8 @@ static void dumpWir(const char* path, int index, const WirFunction* function)
 // Compiles the module at [path] and writes its native code and module record
 // to [out]. Returns false if the module doesn't compile.
 static bool compileModule(const Options* options, const char* path,
-                          int moduleIndex, AotBuffer* out, Totals* totals)
+                          int moduleIndex, AotBuffer* out, AotObject* object,
+                          Totals* totals)
 {
   int length = 0;
   char* source = readFile(path, &length);
@@ -262,9 +267,33 @@ static bool compileModule(const Options* options, const char* path,
       char fnName[128];
       snprintf(fnName, sizeof(fnName), "%s_m%d_f%d", options->table,
                moduleIndex, i);
-      aotEmitC(out, fnName, &function);
-      compiled[i] = true;
-      hashes[i] = wrenAotHashFn(fns[i]);
+      const char* error = NULL;
+      if (options->x64)
+      {
+        if (aotEmitX64(object, AOT_X64_WIN64, fnName, &function, &error))
+        {
+          aotBufferPrintf(out, "int %s(WrenVM* vm, ObjFiber* fiber, CallFrame* frame);\n",
+                          fnName);
+        }
+      }
+      else
+      {
+        aotEmitC(out, fnName, &function);
+      }
+      if (error != NULL)
+      {
+        totals->functionsFailed++;
+        if (options->verbose)
+        {
+          fprintf(stderr, "interpreted %s fn %d (%s): x64: %s\n", path, i,
+                  fns[i]->debug->name ? fns[i]->debug->name : "?", error);
+        }
+      }
+      else
+      {
+        compiled[i] = true;
+        hashes[i] = wrenAotHashFn(fns[i]);
+      }
     }
     wirFree(&function);
   }
@@ -334,6 +363,16 @@ int main(int argc, const char* argv[])
     else if (strcmp(arg, "--table") == 0 && i + 1 < argc) options.table = argv[++i];
     else if (strcmp(arg, "--split") == 0 && i + 1 < argc) options.split = atoi(argv[++i]);
     else if (strcmp(arg, "--dir") == 0 && i + 1 < argc) addDirectory(&options, argv[++i]);
+    else if (strcmp(arg, "--backend") == 0 && i + 1 < argc)
+    {
+      const char* backend = argv[++i];
+      if (strcmp(backend, "x64") == 0) options.x64 = true;
+      else if (strcmp(backend, "c") != 0)
+      {
+        fprintf(stderr, "wren_aot: unknown backend '%s'\n", backend);
+        return 64;
+      }
+    }
     else if (strcmp(arg, "--dump-wir") == 0) options.dumpWir = true;
     else if (strcmp(arg, "--verbose") == 0) options.verbose = true;
     else if (strcmp(arg, "--help") == 0 || strcmp(arg, "-h") == 0)
@@ -359,9 +398,16 @@ int main(int argc, const char* argv[])
   // A stable order gives stable output.
   qsort(options.inputs, options.inputCount, sizeof(char*), comparePaths);
 
+  // Machine code goes in one object file, so the glue needs no splitting.
+  if (options.x64) options.split = 0;
+
+  AotObject object;
+  aotObjectInit(&object);
+
   int chunkCount = options.split > 0 ? options.split : 1;
   AotBuffer* chunks = (AotBuffer*)calloc(chunkCount, sizeof(AotBuffer));
   for (int c = 0; c < chunkCount; c++) aotBufferPrintf(&chunks[c], "%s", fileHeader);
+  if (options.x64) aotX64WriteLayoutCheck(&chunks[0], options.table);
 
   AotBuffer table;
   memset(&table, 0, sizeof(table));
@@ -375,7 +421,7 @@ int main(int argc, const char* argv[])
     AotBuffer module;
     memset(&module, 0, sizeof(module));
     if (compileModule(&options, options.inputs[i], totals.modules, &module,
-                      &totals))
+                      &object, &totals))
     {
       // Put it in the smallest chunk so far.
       int smallest = 0;
@@ -424,6 +470,17 @@ int main(int argc, const char* argv[])
       ok = writeIfChanged(path, &chunks[c]) && ok;
     }
   }
+
+  if (options.x64)
+  {
+    snprintf(path, sizeof(path), "%s.obj", options.output);
+    if (!aotWriteCoff(&object, path))
+    {
+      fprintf(stderr, "wren_aot: cannot write '%s'\n", path);
+      ok = false;
+    }
+  }
+  aotObjectFree(&object);
 
   printf("wren_aot: %d modules (%d skipped: compile errors), %d functions "
          "(%d left to the interpreter)\n",

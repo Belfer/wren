@@ -105,6 +105,11 @@ void wrenAotEndClass(WrenVM* vm);
 void wrenAotBindMethod(WrenVM* vm, bool isStatic, int symbol,
                        ObjModule* module, ObjClass* classObj, Value method);
 Value wrenAotImportModule(WrenVM* vm, Value name);
+
+// After wrenAotImportModule put its result in [*slot]: runs the module body if
+// it is a closure (returns WREN_AOT_FRAME), or records the already loaded
+// module as the last one (returns WREN_AOT_CONTINUE).
+int wrenAotFinishImport(WrenVM* vm, ObjFiber* fiber, Value* slot);
 Value wrenAotGetModuleVariable(WrenVM* vm, ObjModule* module, Value name);
 
 // Building blocks for generated C --------------------------------------------

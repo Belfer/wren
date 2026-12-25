@@ -476,3 +476,91 @@ path. Anything else, including `Num == String`, makes the normal call.
   the C backend's results as the reference.
 - Before or alongside it, as optimisation work: direct native-to-native calls
   for block methods, and an inline cache for method lookup.
+
+## 13. Milestone 3: status
+
+`wren_aot --backend x64` writes machine code for Windows x64 straight to a
+COFF object file, `<out>.obj`, with no C compiler involved. Next to it goes
+a small glue file, `<out>.c`, that the host compiles: it declares the native
+functions and holds the module records and the table, exactly as the C
+backend does. The host links both. `--split` is ignored with this backend.
+
+### Layout
+
+- `src/aot/wren_aot_obj.c/.h`: a format-neutral object model (sections,
+  symbols, REL32 and ADDR32NB relocations) and the AMD64 COFF writer. The
+  writer handles more than 65,535 relocations in a section
+  (`IMAGE_SCN_LNK_NRELOC_OVFL`). An ELF writer for milestone 4 goes beside
+  it.
+- `src/aot/wren_aot_x64.c/.h`: the encoder and the backend. What differs
+  between calling conventions is in one `Abi` table (argument registers,
+  shadow space, callee-saved registers, pinned registers); `win64` is the
+  only entry for now.
+
+### Code shape
+
+- Pinned in callee-saved registers for the whole function: `vm` (RBX),
+  `fiber` (RSI), `frame` (RDI), the frame's stack start (R12), the
+  bytecode (R13), the constants (R14), the closure's upvalues (R15) and the
+  `ObjFn` (RBP). RAX, RCX, RDX, R10 and R11 are scratch. Wren values stay in
+  their stack slots, as in the C backend; keeping them in registers is
+  milestone 5 work.
+- The prologue pushes the eight registers and reserves 56 bytes (shadow
+  space and two stack arguments, 16-byte aligned). Every function gets
+  `.xdata` unwind codes and a `.pdata` entry, so debuggers, profilers and
+  SEH can walk through native frames. `dumpbin /unwindinfo` on the test
+  runner lists all 2,608 functions with the expected codes. Nothing in the
+  test suite walks the stack at run time, so the tables are checked
+  statically only.
+- The entry point reads `frame->ip` and dispatches to the resume point
+  through a binary compare tree. It returns `WREN_AOT_INTERPRET` while the
+  line hook is on, as the C backend does.
+- Helpers are reached by `call rel32` with a REL32 relocation. They are the
+  same run-time helpers the C output calls, so the two backends share every
+  rule about GC (sync `stackTop` before allocating, reload `frame` and the
+  stack after any call), fibers, imports and errors.
+  `wrenAotFinishImport` was added so the import sequence needs no inline
+  type check of the module value.
+- Inline in machine code: slot moves, constants, `null/true/false`, module
+  variables, upvalues, fields, jumps and the falsy test, and the `Num` fast
+  paths for `+ - * /`, comparisons, `==`, `!=` and unary `-` (SSE2, with
+  NaN handled as in C). The bitwise operators and `%` call the generic path.
+- The machine code reads VM structures at offsets taken when `wren_aot` was
+  built. The glue file repeats them, with the value constants and
+  `WREN_NAN_TAGGING`, as a compile-time check against the host's headers. A
+  host built with a different layout fails to compile rather than crashing.
+
+### Build
+
+premake gains `wren_test_aot_x64` (Windows, `64bit` platform only). Its
+pre-build step runs `wren_aot --backend x64 --table wrenAotTestModules -o
+build/aot_x64/aot_tests --dir test`, and it links `aot_tests.obj` next to
+the test runner. Compiling the whole suite with the tool takes about a
+second, against minutes of MSVC time for the C backend's 11 MB of C.
+
+### Results (Windows 10, VS 2022, x64)
+
+- `util/test.py --suffix=_aot_x64`: 867 of 867, Release and Debug
+  (`_aot_x64_d`). It passed on the first build.
+- `util/aot_coverage.py --suffix=_x64`: identical to the C backend. 2,525
+  functions attached, 0 rejected, 18 intended fallbacks (the debugger test),
+  770,279 native entries.
+- GC stress: the same 8 failures as untouched `debugger-hooks` (class
+  attributes, `deeply_nested_gc`, `many_reallocations`,
+  `sample_count_multiple`), and nothing else.
+- Speed, ms, best of 3 (interpreter / C backend / x64): `fib` 233 / 149 /
+  144, `string_equals` 187 / 112 / 120, `delta_blue` 168 / 137 / 156, `for`
+  95 / 66 / 69, `binary_trees` 241 / 208 / 204, `map_numeric` 1074 / 981 /
+  982, `method_call` 125 / 130 / 128, `fibers` 55 / 63 / 53, `api_call` 59 /
+  59 / 60. The x64 code matches what MSVC makes of the C output, within
+  noise, except `delta_blue`, where MSVC keeps more values in registers.
+  These timings are from a different run than milestone 2's, on a less
+  loaded machine.
+- The test runner is 5.2 MB with x64 code, against 11.3 MB for the C
+  backend.
+
+### Next
+
+- Milestone 4: the System V ABI entry and an ELF writer, then CI on Linux.
+- Milestone 5: slots in registers between resume points, direct native
+  calls, inline caches.
