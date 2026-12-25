@@ -177,6 +177,7 @@ void wrenCollectGarbage(WrenVM* vm)
   // Now that we have grayed the roots, do a depth-first search over all of the
   // reachable objects.
   wrenBlackenObjects(vm);
+  wrenProcessWeakRefs(vm);
 
   // Collect the white objects.
   Obj** obj = &vm->first;
@@ -536,7 +537,8 @@ static Value validateSuperclass(WrenVM* vm, Value name, Value superclassValue,
       superclass == vm->stringClass ||
       superclass == vm->boolClass ||
       superclass == vm->nullClass ||
-      superclass == vm->numClass)
+      superclass == vm->numClass ||
+      superclass == vm->weakRefClass)
   {
     return wrenStringFormat(vm,
         "Class '@' cannot inherit from built-in class '@'.",

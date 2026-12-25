@@ -125,6 +125,12 @@ struct WrenVM
   ObjFiber* debugFiber;   // the suspended fiber, or NULL
   bool debugErrorPending; // suspended at an error: resuming finishes it
   bool debugResuming;     // runInterpreter is continuing a suspended fiber
+
+  ObjClass* weakRefClass;
+
+  // Weak references reached during the current GC whose targets haven't been
+  // marked yet. Only used while collecting.
+  ObjWeakRef* pendingWeakRefs;
 };
 
 // A generic allocation function that handles all explicit memory management.

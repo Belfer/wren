@@ -58,6 +58,7 @@
 #define AS_NUM(value)       (wrenValueToNum(value))             // double
 #define AS_RANGE(v)         ((ObjRange*)AS_OBJ(v))              // ObjRange*
 #define AS_STRING(v)        ((ObjString*)AS_OBJ(v))             // ObjString*
+#define AS_WEAKREF(v)       ((ObjWeakRef*)AS_OBJ(v))            // ObjWeakRef*
 #define AS_CSTRING(v)       (AS_STRING(v)->value)               // const char*
 
 // These macros promote a primitive C value to a full Wren Value. There are
@@ -80,6 +81,7 @@
 #define IS_MAP(value) (wrenIsObjType(value, OBJ_MAP))           // ObjMap
 #define IS_RANGE(value) (wrenIsObjType(value, OBJ_RANGE))       // ObjRange
 #define IS_STRING(value) (wrenIsObjType(value, OBJ_STRING))     // ObjString
+#define IS_WEAKREF(value) (wrenIsObjType(value, OBJ_WEAKREF))   // ObjWeakRef
 
 // Creates a new string object from [text], which should be a bare C string
 // literal. This determines the length of the string automatically at compile
@@ -99,7 +101,8 @@ typedef enum {
   OBJ_MODULE,
   OBJ_RANGE,
   OBJ_STRING,
-  OBJ_UPVALUE
+  OBJ_UPVALUE,
+  OBJ_WEAKREF
 } ObjType;
 
 typedef struct sObjClass ObjClass;
@@ -505,6 +508,25 @@ typedef struct
   bool isInclusive;
 } ObjRange;
 
+// A reference to an object that does not keep it alive. It can also carry a
+// value that is kept alive only while the target is, which makes it an
+// ephemeron: references from [value] back to [target] don't keep [target]
+// alive either.
+typedef struct sObjWeakRef
+{
+  Obj obj;
+
+  // The referenced object, or NULL once it has been collected.
+  Obj* target;
+
+  // Kept alive only while [target] is. Cleared to null when [target] is
+  // collected.
+  Value value;
+
+  // During a GC, links weak references whose target hasn't been reached yet.
+  struct sObjWeakRef* nextPending;
+} ObjWeakRef;
+
 // An IEEE 754 double-precision float is a 64-bit value with bits laid out like:
 //
 // 1 Sign bit
@@ -784,6 +806,10 @@ static inline bool wrenStringEqualsCString(const ObjString* a,
 // Creates a new open upvalue pointing to [value] on the stack.
 ObjUpvalue* wrenNewUpvalue(WrenVM* vm, Value* value);
 
+// Creates a weak reference to [target] that holds [value] while [target] is
+// alive.
+ObjWeakRef* wrenNewWeakRef(WrenVM* vm, Obj* target, Value value);
+
 // Mark [obj] as reachable and still in use. This should only be called
 // during the sweep phase of a garbage collection.
 void wrenGrayObj(WrenVM* vm, Obj* obj);
@@ -800,6 +826,11 @@ void wrenGrayBuffer(WrenVM* vm, ValueBuffer* buffer);
 // been marked. After that, all objects are either white (freeable) or black
 // (in use and fully traversed).
 void wrenBlackenObjects(WrenVM* vm);
+
+// Call after marking everything reachable from the roots. Marks the values of
+// weak references whose targets are reachable, repeating until nothing new is
+// reached, then clears the weak references whose targets are not.
+void wrenProcessWeakRefs(WrenVM* vm);
 
 // Releases all memory owned by [obj], including [obj] itself.
 void wrenFreeObj(WrenVM* vm, Obj* obj);

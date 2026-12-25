@@ -897,6 +897,35 @@ DEF_PRIMITIVE(object_type)
   RETURN_OBJ(wrenGetClass(vm, args[0]));
 }
 
+DEF_PRIMITIVE(weakref_new)
+{
+  if (!IS_OBJ(args[1])) RETURN_ERROR("Target must be an object.");
+  RETURN_OBJ(wrenNewWeakRef(vm, AS_OBJ(args[1]), NULL_VAL));
+}
+
+DEF_PRIMITIVE(weakref_new2)
+{
+  if (!IS_OBJ(args[1])) RETURN_ERROR("Target must be an object.");
+  RETURN_OBJ(wrenNewWeakRef(vm, AS_OBJ(args[1]), args[2]));
+}
+
+DEF_PRIMITIVE(weakref_target)
+{
+  ObjWeakRef* ref = AS_WEAKREF(args[0]);
+  if (ref->target == NULL) RETURN_NULL;
+  RETURN_OBJ(ref->target);
+}
+
+DEF_PRIMITIVE(weakref_value)
+{
+  RETURN_VAL(AS_WEAKREF(args[0])->value);
+}
+
+DEF_PRIMITIVE(weakref_isAlive)
+{
+  RETURN_BOOL(AS_WEAKREF(args[0])->target != NULL);
+}
+
 DEF_PRIMITIVE(range_from)
 {
   RETURN_NUM(AS_RANGE(args[0])->from);
@@ -1466,6 +1495,13 @@ void wrenInitializeCore(WrenVM* vm)
   PRIMITIVE(vm->rangeClass, "iterate(_)", range_iterate);
   PRIMITIVE(vm->rangeClass, "iteratorValue(_)", range_iteratorValue);
   PRIMITIVE(vm->rangeClass, "toString", range_toString);
+
+  vm->weakRefClass = AS_CLASS(wrenFindVariable(vm, coreModule, "WeakRef"));
+  PRIMITIVE(vm->weakRefClass->obj.classObj, "new(_)", weakref_new);
+  PRIMITIVE(vm->weakRefClass->obj.classObj, "new(_,_)", weakref_new2);
+  PRIMITIVE(vm->weakRefClass, "target", weakref_target);
+  PRIMITIVE(vm->weakRefClass, "value", weakref_value);
+  PRIMITIVE(vm->weakRefClass, "isAlive", weakref_isAlive);
 
   ObjClass* systemClass = AS_CLASS(wrenFindVariable(vm, coreModule, "System"));
   PRIMITIVE(systemClass->obj.classObj, "clock", system_clock);

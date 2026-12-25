@@ -978,6 +978,17 @@ ObjUpvalue* wrenNewUpvalue(WrenVM* vm, Value* value)
   return upvalue;
 }
 
+ObjWeakRef* wrenNewWeakRef(WrenVM* vm, Obj* target, Value value)
+{
+  ObjWeakRef* ref = ALLOCATE(vm, ObjWeakRef);
+  initObj(vm, &ref->obj, OBJ_WEAKREF, vm->weakRefClass);
+
+  ref->target = target;
+  ref->value = value;
+  ref->nextPending = NULL;
+  return ref;
+}
+
 void wrenGrayObj(WrenVM* vm, Obj* obj)
 {
   if (obj == NULL) return;
@@ -1195,6 +1206,26 @@ static void blackenUpvalue(WrenVM* vm, ObjUpvalue* upvalue)
   vm->bytesAllocated += sizeof(ObjUpvalue);
 }
 
+static void blackenWeakRef(WrenVM* vm, ObjWeakRef* ref)
+{
+  // Keep track of how much memory is still in use.
+  vm->bytesAllocated += sizeof(ObjWeakRef);
+
+  // Never mark the target. Mark the value only once the target is known to be
+  // reachable; until then, wrenProcessWeakRefs() decides.
+  if (ref->target == NULL) return;
+
+  if (ref->target->isDark)
+  {
+    wrenGrayValue(vm, ref->value);
+  }
+  else
+  {
+    ref->nextPending = vm->pendingWeakRefs;
+    vm->pendingWeakRefs = ref;
+  }
+}
+
 static void blackenObject(WrenVM* vm, Obj* obj)
 {
 #if WREN_DEBUG_TRACE_MEMORY
@@ -1218,6 +1249,7 @@ static void blackenObject(WrenVM* vm, Obj* obj)
     case OBJ_RANGE:    blackenRange(   vm, (ObjRange*)   obj); break;
     case OBJ_STRING:   blackenString(  vm, (ObjString*)  obj); break;
     case OBJ_UPVALUE:  blackenUpvalue( vm, (ObjUpvalue*) obj); break;
+    case OBJ_WEAKREF:  blackenWeakRef( vm, (ObjWeakRef*) obj); break;
   }
 }
 
@@ -1229,6 +1261,46 @@ void wrenBlackenObjects(WrenVM* vm)
     Obj* obj = vm->gray[--vm->grayCount];
     blackenObject(vm, obj);
   }
+}
+
+void wrenProcessWeakRefs(WrenVM* vm)
+{
+  // A pending reference's value becomes reachable once its target is, and
+  // marking that value can reach more targets, so repeat until stable.
+  bool reachedMore;
+  do
+  {
+    reachedMore = false;
+
+    ObjWeakRef** ref = &vm->pendingWeakRefs;
+    while (*ref != NULL)
+    {
+      if ((*ref)->target->isDark)
+      {
+        ObjWeakRef* live = *ref;
+        *ref = live->nextPending;
+        wrenGrayValue(vm, live->value);
+        reachedMore = true;
+      }
+      else
+      {
+        ref = &(*ref)->nextPending;
+      }
+    }
+
+    // This may push newly reached weak references onto the pending list.
+    if (reachedMore) wrenBlackenObjects(vm);
+  } while (reachedMore);
+
+  // Whatever is left points at objects that are about to be freed.
+  for (ObjWeakRef* ref = vm->pendingWeakRefs; ref != NULL;
+       ref = ref->nextPending)
+  {
+    ref->target = NULL;
+    ref->value = NULL_VAL;
+  }
+
+  vm->pendingWeakRefs = NULL;
 }
 
 void wrenFreeObj(WrenVM* vm, Obj* obj)
@@ -1296,6 +1368,7 @@ void wrenFreeObj(WrenVM* vm, Obj* obj)
     case OBJ_RANGE:
     case OBJ_STRING:
     case OBJ_UPVALUE:
+    case OBJ_WEAKREF:
       break;
   }
 

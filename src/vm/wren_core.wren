@@ -437,6 +437,312 @@ class MapValueSequence is Sequence {
 
 class Range is Sequence {}
 
+class WeakRef {
+  toString { isAlive ? "WeakRef(%(target))" : "WeakRef(dead)" }
+}
+
+// A GDScript-style signal: handlers connected to it run when it is emitted,
+// and fibers can await its next emit. A `signal name(params)` declaration in a
+// class body compiles to a getter that lazily creates one of these.
+// A handle to one handler connected to a signal.
+class SignalConnection {
+  construct new_(signal, owner, fn, isOneShot, hasOwner) {
+    _signal = signal
+    _isOneShot = isOneShot
+    _isConnected = true
+    if (hasOwner) {
+      // An ephemeron: the handler is kept only while the owner is alive, and
+      // the handler capturing the owner doesn't keep the owner alive.
+      _ref = WeakRef.new(owner, fn)
+    } else {
+      _fn = fn
+    }
+  }
+
+  signal { _signal }
+  isOneShot { _isOneShot }
+  hasOwner { _ref != null }
+
+  // The handler, or null once its owner has been collected.
+  fn { _ref == null ? _fn : _ref.value }
+
+  // The owner, or null if there is none or it has been collected.
+  owner { _ref == null ? null : _ref.target }
+
+  isConnected { _isConnected && !isOwnerDead_ }
+
+  // Disconnects this handler. Returns false if it was already disconnected.
+  disconnect() { _isConnected && _signal.disconnect(this) }
+
+  // Internal.
+  isConnected_=(value) { _isConnected = value }
+  isOwnerDead_ { _ref != null && !_ref.isAlive }
+
+  // Called by Signal right before invoking the handler. Returns the function
+  // to call, or null to skip it. The caller keeps the function in a local, so
+  // the owner can't be collected while the handler runs.
+  //
+  // One-shot handlers disconnect themselves first, as in Godot, so a handler
+  // that emits the same signal again doesn't run twice.
+  fire_() {
+    if (!_isConnected) return null
+    var fn = this.fn
+    if (fn == null || _isOneShot) _signal.disconnect(this)
+    return fn
+  }
+}
+
+// A fiber waiting for the next emit.
+class SignalWaiter_ {
+  construct new_(fiber) {
+    _fiber = fiber
+    _isDone = false
+  }
+
+  isDone { _isDone }
+  value { _value }
+
+  resume_(value) {
+    _isDone = true
+    _value = value
+    // Run the waiting fiber now, synchronously, until it yields again or
+    // finishes. Control then comes back to the emitter.
+    if (!_fiber.isDone) _fiber.call()
+  }
+}
+
+class Signal {
+  construct new() { init_(null, null) }
+  construct new(name) { init_(name, null) }
+
+  // [params] is a list of parameter names, like GDScript's
+  // `signal hit(damage, source)`. When given, connect() rejects handlers that
+  // need more arguments and emit() checks the argument count.
+  construct new(name, params) {
+    if (!(params is List)) Fiber.abort("Signal parameters must be a list.")
+    init_(name, params)
+  }
+
+  init_(name, params) {
+    _name = name
+    _params = params
+    _connections = []
+    _waiters = []
+  }
+
+  name { _name }
+  params { _params }
+  arity { _params == null ? null : _params.count }
+  connectionCount {
+    prune_()
+    return _connections.count
+  }
+
+  hasConnections { connectionCount > 0 }
+
+  // Connects [fn]. Returns a SignalConnection that can be used to disconnect it.
+  connect(fn) { connect_(null, fn, false, false) }
+
+  // Connects [fn] on behalf of [owner]: the connection is dropped
+  // automatically once [owner] is garbage collected, as Godot drops
+  // connections to a freed object. [fn] may capture [owner] (or `this`)
+  // without keeping it alive. Written with a block:
+  //
+  //     player.died.connect(this) { onPlayerDied() }
+  //
+  // disconnectOwner(owner) removes them all immediately.
+  connect(owner, fn) { connect_(owner, fn, false, true) }
+
+  // Like connect(), but the handler is removed after it runs once.
+  once(fn) { connect_(null, fn, true, false) }
+  once(owner, fn) { connect_(owner, fn, true, true) }
+
+  connect_(owner, fn, isOneShot, hasOwner) {
+    if (!(fn is Fn)) Fiber.abort("Signal handler must be a function.")
+    if (hasOwner && (owner == null || owner is Num || owner is Bool)) {
+      Fiber.abort("Signal owner must be an object.")
+    }
+    if (_params != null && fn.arity > _params.count) {
+      Fiber.abort("Handler takes %(fn.arity) arguments but signal " +
+                  "'%(_name)' only passes %(_params.count).")
+    }
+    var connection = SignalConnection.new_(this, owner, fn, isOneShot, hasOwner)
+    _connections.add(connection)
+    return connection
+  }
+
+  // [handler] is either a SignalConnection or the function that was connected.
+  isConnected(handler) {
+    prune_()
+    return indexOf_(handler) != -1
+  }
+
+  // Disconnects [handler] (a SignalConnection or a connected function). Returns
+  // whether anything was removed. If a function was connected more than
+  // once, only the oldest connection is removed.
+  disconnect(handler) {
+    prune_()
+    var index = indexOf_(handler)
+    if (index == -1) return false
+    _connections.removeAt(index).isConnected_ = false
+    return true
+  }
+
+  // Disconnects every handler connected with [owner]. Returns how many.
+  disconnectOwner(owner) {
+    prune_()
+    var removed = 0
+    var i = _connections.count - 1
+    while (i >= 0) {
+      if (_connections[i].owner == owner) {
+        _connections.removeAt(i).isConnected_ = false
+        removed = removed + 1
+      }
+      i = i - 1
+    }
+    return removed
+  }
+
+  indexOf_(handler) {
+    for (i in 0..._connections.count) {
+      var connection = _connections[i]
+      if (connection == handler || connection.fn == handler) return i
+    }
+    return -1
+  }
+
+  // Drops connections whose owner has been collected.
+  prune_() {
+    var i = _connections.count - 1
+    while (i >= 0) {
+      if (_connections[i].isOwnerDead_) {
+        _connections.removeAt(i).isConnected_ = false
+      }
+      i = i - 1
+    }
+  }
+
+  disconnectAll() {
+    for (connection in _connections) connection.isConnected_ = false
+    _connections.clear()
+  }
+
+  // Suspends the current fiber until the signal is next emitted, and returns
+  // what was emitted: null for emit(), the value for emit(a), and a list for
+  // two or more arguments.
+  //
+  // Like `await` in GDScript, this only works in a coroutine: a fiber that
+  // was started with call() or try(), or is driven by a host scheduler. If
+  // the fiber is resumed by something other than this signal, it yields
+  // again and keeps waiting.
+  await {
+    var waiter = SignalWaiter_.new_(Fiber.current)
+    _waiters.add(waiter)
+    while (!waiter.isDone) Fiber.yield()
+    return waiter.value
+  }
+
+  // Handlers connected while an emit is running are not called until the
+  // next emit. Handlers disconnected while it runs are skipped. An error in a
+  // handler aborts the emitting fiber, as any other Wren error would.
+  emit() {
+    checkArgs_(0)
+    for (h in _connections.toList) {
+      var fn = h.fire_()
+      if (fn != null) fn.call()
+    }
+    wake_(null)
+  }
+
+  emit(a) {
+    checkArgs_(1)
+    for (h in _connections.toList) {
+      var fn = h.fire_()
+      if (fn != null) fn.call(a)
+    }
+    wake_(a)
+  }
+
+  emit(a, b) {
+    checkArgs_(2)
+    for (h in _connections.toList) {
+      var fn = h.fire_()
+      if (fn != null) fn.call(a, b)
+    }
+    wake_([a, b])
+  }
+
+  emit(a, b, c) {
+    checkArgs_(3)
+    for (h in _connections.toList) {
+      var fn = h.fire_()
+      if (fn != null) fn.call(a, b, c)
+    }
+    wake_([a, b, c])
+  }
+
+  emit(a, b, c, d) {
+    checkArgs_(4)
+    for (h in _connections.toList) {
+      var fn = h.fire_()
+      if (fn != null) fn.call(a, b, c, d)
+    }
+    wake_([a, b, c, d])
+  }
+
+  emit(a, b, c, d, e) {
+    checkArgs_(5)
+    for (h in _connections.toList) {
+      var fn = h.fire_()
+      if (fn != null) fn.call(a, b, c, d, e)
+    }
+    wake_([a, b, c, d, e])
+  }
+
+  emit(a, b, c, d, e, f) {
+    checkArgs_(6)
+    for (h in _connections.toList) {
+      var fn = h.fire_()
+      if (fn != null) fn.call(a, b, c, d, e, f)
+    }
+    wake_([a, b, c, d, e, f])
+  }
+
+  emit(a, b, c, d, e, f, g) {
+    checkArgs_(7)
+    for (h in _connections.toList) {
+      var fn = h.fire_()
+      if (fn != null) fn.call(a, b, c, d, e, f, g)
+    }
+    wake_([a, b, c, d, e, f, g])
+  }
+
+  emit(a, b, c, d, e, f, g, i) {
+    checkArgs_(8)
+    for (h in _connections.toList) {
+      var fn = h.fire_()
+      if (fn != null) fn.call(a, b, c, d, e, f, g, i)
+    }
+    wake_([a, b, c, d, e, f, g, i])
+  }
+
+  checkArgs_(count) {
+    if (_params != null && count != _params.count) {
+      Fiber.abort("Signal '%(_name)' takes %(_params.count) arguments, " +
+                  "got %(count).")
+    }
+  }
+
+  wake_(value) {
+    if (_waiters.isEmpty) return
+    var waiters = _waiters
+    _waiters = []
+    for (waiter in waiters) waiter.resume_(value)
+  }
+
+  toString { _name == null ? "Signal" : "Signal(%(_name))" }
+}
+
 class System {
   static print() {
     writeString_("\n")
