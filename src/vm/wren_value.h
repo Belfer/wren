@@ -187,6 +187,10 @@ typedef struct sObjUpvalue
   // If the upvalue is closed (i.e. the local variable it was pointing to has
   // been popped off the stack) then the closed-over value will be hoisted out
   // of the stack into here. [value] will then be changed to point to this.
+  //
+  // While the upvalue is still open, this holds the fiber whose stack [value]
+  // points into instead. The GC marks it, so a closure that captured a local
+  // keeps that fiber alive even if nothing else references it.
   Value closed;
 
   // Open upvalues are stored in a linked list by the fiber. This points to the
