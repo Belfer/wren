@@ -1756,7 +1756,14 @@ void wrenEnsureSlots(WrenVM* vm, int numSlots)
   int needed = (int)(vm->apiStack - vm->fiber->stack) + numSlots;
   wrenEnsureStack(vm, vm->fiber, needed);
   
-  vm->fiber->stackTop = vm->apiStack + numSlots;
+  // Clear the new slots. The GC marks every slot below stackTop, and the host
+  // may allocate (and so trigger a GC) before it fills them in.
+  Value* newTop = vm->apiStack + numSlots;
+  for (Value* slot = vm->fiber->stackTop; slot < newTop; slot++)
+  {
+    *slot = NULL_VAL;
+  }
+  vm->fiber->stackTop = newTop;
 }
 
 // Ensures that [slot] is a valid index into the API's stack of slots.
