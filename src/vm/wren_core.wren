@@ -437,6 +437,10 @@ class MapValueSequence is Sequence {
 
 class Range is Sequence {}
 
+class WeakRef {
+  toString { isAlive ? "WeakRef(%(target))" : "WeakRef(dead)" }
+}
+
 class System {
   static print() {
     writeString_("\n")

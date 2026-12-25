@@ -60,6 +60,7 @@ static void dumpObject(Obj* obj)
     case OBJ_RANGE: printf("[range %p]", obj); break;
     case OBJ_STRING: printf("%s", ((ObjString*)obj)->value); break;
     case OBJ_UPVALUE: printf("[upvalue %p]", obj); break;
+    case OBJ_WEAKREF: printf("[weakref %p]", obj); break;
     default: printf("[unknown object %d]", obj->type); break;
   }
 }

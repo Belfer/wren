@@ -111,6 +111,12 @@ struct WrenVM
   // There is a single global symbol table for all method names on all classes.
   // Method calls are dispatched directly by index in this table.
   SymbolTable methodNames;
+
+  ObjClass* weakRefClass;
+
+  // Weak references reached during the current GC whose targets haven't been
+  // marked yet. Only used while collecting.
+  ObjWeakRef* pendingWeakRefs;
 };
 
 // A generic allocation function that handles all explicit memory management.
