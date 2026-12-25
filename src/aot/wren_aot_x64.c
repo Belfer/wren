@@ -1,4 +1,5 @@
 #include <stddef.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -30,27 +31,49 @@ enum
 // What differs between x64 calling conventions. Native code keeps the values
 // it uses everywhere in callee-saved registers ("pinned"); RAX, RCX, RDX, R10
 // and R11 are scratch, and never hold anything across a call.
+//
+// A convention with too few callee-saved registers keeps the least used
+// values in spill slots in the native frame instead: SPILL(n) is [rsp +
+// spillBase + 8n]. Only values that never change after entry may be spilled,
+// and vm, fiber, frame and stack must be registers (they are passed as
+// ARG_PINNED and used as bases everywhere).
+#define SPILL(n) (16 + (n))
+#define IS_SPILL(pin) ((pin) >= 16)
+
 typedef struct
 {
   int argRegs[6];
   int numArgRegs;
   int shadowSpace;     // Bytes the caller reserves above the stack arguments.
+  int maxStackArgs;    // Stack argument slots reserved above the shadow space.
   int saved[8];        // Callee-saved registers pushed by the prologue.
   int numSaved;
   int frameAlloc;      // Bytes the prologue subtracts from RSP after pushing.
+  int spillBase;       // Offset from RSP of SPILL(0).
 
-  // Pinned registers.
+  // Pinned values: registers, or SPILL(n).
   int vm, fiber, frame, stack, code, constants, upvalues, fn;
 } Abi;
 
 static const Abi win64 = {
   { RCX, RDX, R8, R9 }, 4,
-  32,
+  32, 2,
   { RBX, RBP, RDI, RSI, R12, R13, R14, R15 }, 8,
   // 8 pushes leave RSP 8 bytes off 16-byte alignment; 56 bytes realigns it
   // and leaves room for the shadow space and two stack arguments.
-  56,
+  56, 48,
   RBX, RSI, RDI, R12, R13, R14, R15, RBP
+};
+
+// System V has six callee-saved registers; RSI and RDI carry arguments.
+static const Abi sysv = {
+  { RDI, RSI, RDX, RCX, R8, R9 }, 6,
+  0, 0,
+  { RBX, RBP, R12, R13, R14, R15 }, 6,
+  // 6 pushes leave RSP 8 bytes off 16-byte alignment; 24 bytes realigns it
+  // and holds the two spill slots.
+  24, 0,
+  RBX, R12, R13, R14, R15, RBP, SPILL(1), SPILL(0)
 };
 
 // VM layout ------------------------------------------------------------------------
@@ -84,8 +107,24 @@ static const Abi win64 = {
 #define VAL_SIGN   ((uint64_t)SIGN_BIT)
 #define OBJ_MASK   (~(uint64_t)(SIGN_BIT | QNAN))
 
-void aotX64WriteLayoutCheck(AotBuffer* out, const char* table)
+void aotX64WriteLayoutCheck(AotBuffer* out, AotX64Target target,
+                            const char* table)
 {
+  if (target != AOT_X64_SYSV)
+  {
+    aotBufferPrintf(out,
+      "#if !defined(_WIN64) || !(defined(_M_X64) || defined(__x86_64__))\n"
+      "  #error \"This machine code is for Windows x64.\"\n"
+      "#endif\n\n");
+  }
+  else
+  {
+    aotBufferPrintf(out,
+      "#if defined(_WIN32) || !defined(__x86_64__) || defined(__ILP32__)\n"
+      "  #error \"This machine code is for x86-64 System V.\"\n"
+      "#endif\n\n");
+  }
+
   aotBufferPrintf(out,
     "#include <stddef.h>\n"
     "\n"
@@ -100,6 +139,7 @@ void aotX64WriteLayoutCheck(AotBuffer* out, const char* table)
     "    offsetof(CallFrame, stackStart) == %u && sizeof(CallFrame) == %u &&\n"
     "    offsetof(ObjFiber, stackTop) == %u && offsetof(ObjFiber, frames) == %u &&\n"
     "    offsetof(ObjFiber, numFrames) == %u && offsetof(ObjFiber, error) == %u &&\n"
+    "    sizeof(((ObjFiber*)0)->numFrames) == 4 && sizeof(((WrenVM*)0)->debugLineHook) == 1 &&\n"
     "    offsetof(ObjClosure, fn) == %u && offsetof(ObjClosure, upvalues) == %u &&\n"
     "    offsetof(ObjFn, code) + offsetof(ByteBuffer, data) == %u &&\n"
     "    offsetof(ObjFn, constants) + offsetof(ValueBuffer, data) == %u &&\n"
@@ -140,6 +180,7 @@ typedef struct
 {
   AotObject* object;
   AotBytes* code;
+  AotX64Target target;
   const Abi* abi;
   const WirFunction* function;
 
@@ -344,8 +385,17 @@ static void addFixup(X64* x, uint32_t position, int target)
 static void jccLabel(X64* x, int cc, int target) { addFixup(x, jcc(x, cc), target); }
 static void jmpLabel(X64* x, int target)         { addFixup(x, jmp(x), target); }
 
+#define SYSV_TEST_SUFFIX "__sysv"
+
 static void call(X64* x, const char* symbol)
 {
+  char thunk[128];
+  if (x->target == AOT_X64_SYSV_TEST)
+  {
+    // Through the helper's thunk; aotX64FinishObject defines it.
+    snprintf(thunk, sizeof(thunk), "%s" SYSV_TEST_SUFFIX, symbol);
+    symbol = thunk;
+  }
   emit8(x, 0xE8);
   uint32_t position = here(x);
   emit32(x, 0);
@@ -384,6 +434,27 @@ static void loadSlot(X64* x, int reg, int slot)
 static void storeSlot(X64* x, int slot, int reg)
 {
   store(x, x->abi->stack, slotDisp(slot), reg);
+}
+
+static int32_t spillDisp(X64* x, int pin)
+{
+  return x->abi->spillBase + 8 * (pin - SPILL(0));
+}
+
+// Returns a register holding the pinned value [pin]: its own register, or
+// [scratch] loaded from its spill slot.
+static int pinned(X64* x, int pin, int scratch)
+{
+  if (!IS_SPILL(pin)) return pin;
+  load(x, scratch, RSP, spillDisp(x, pin));
+  return scratch;
+}
+
+// Sets the pinned value [pin] from [reg].
+static void setPinned(X64* x, int pin, int reg)
+{
+  if (IS_SPILL(pin)) store(x, RSP, spillDisp(x, pin), reg);
+  else if (pin != reg) movReg(x, pin, reg);
 }
 
 // frame->ip = code + offset
@@ -494,14 +565,14 @@ static void loadArg(X64* x, int reg, Arg a)
     case ARG_SLOT:        loadSlot(x, reg, (int)a.value); break;
     case ARG_SLOT_ADDR:   lea(x, reg, abi->stack, slotDisp((int)a.value)); break;
     case ARG_SLOT_OBJ:    loadSlot(x, reg, (int)a.value); maskObject(x, reg); break;
-    case ARG_CONST:       load(x, reg, abi->constants, (int32_t)a.value * 8); break;
+    case ARG_CONST:       load(x, reg, pinned(x, abi->constants, reg), (int32_t)a.value * 8); break;
     case ARG_CONST_OBJ:
-      load(x, reg, abi->constants, (int32_t)a.value * 8);
+      load(x, reg, pinned(x, abi->constants, reg), (int32_t)a.value * 8);
       maskObject(x, reg);
       break;
     case ARG_CODE_ADDR:   lea(x, reg, abi->code, (int32_t)a.value); break;
     case ARG_CODE_U16:    loadU16BigEndian(x, reg, abi->code, (int32_t)a.value); break;
-    case ARG_MODULE:      load(x, reg, abi->fn, OFF_FN_MODULE); break;
+    case ARG_MODULE:      load(x, reg, pinned(x, abi->fn, reg), OFF_FN_MODULE); break;
     case ARG_LAST_MODULE: load(x, reg, abi->vm, OFF_VM_LASTMODULE); break;
   }
 }
@@ -509,6 +580,11 @@ static void loadArg(X64* x, int reg, Arg a)
 static void callHelper(X64* x, const char* symbol, const Arg* args, int count)
 {
   const Abi* abi = x->abi;
+  if (count - abi->numArgRegs > abi->maxStackArgs)
+  {
+    x->error = "helper call needs more stack arguments than the frame has";
+    return;
+  }
   for (int i = abi->numArgRegs; i < count; i++)
   {
     loadArg(x, RAX, args[i]);
@@ -649,7 +725,7 @@ static void emitInst(X64* x, const WirInst* inst)
   switch (inst->op)
   {
     case WIR_CONSTANT:
-      load(x, RAX, abi->constants, inst->index * 8);
+      load(x, RAX, pinned(x, abi->constants, RAX), inst->index * 8);
       storeSlot(x, inst->dst, RAX);
       break;
 
@@ -667,14 +743,14 @@ static void emitInst(X64* x, const WirInst* inst)
       break;
 
     case WIR_LOAD_UPVALUE:
-      load(x, RAX, abi->upvalues, inst->index * 8);
+      load(x, RAX, pinned(x, abi->upvalues, RAX), inst->index * 8);
       load(x, RAX, RAX, OFF_UPVALUE_VALUE);
       load(x, RAX, RAX, 0);
       storeSlot(x, inst->dst, RAX);
       break;
 
     case WIR_STORE_UPVALUE:
-      load(x, RCX, abi->upvalues, inst->index * 8);
+      load(x, RCX, pinned(x, abi->upvalues, RCX), inst->index * 8);
       load(x, RCX, RCX, OFF_UPVALUE_VALUE);
       loadSlot(x, RAX, inst->src);
       store(x, RCX, 0, RAX);
@@ -682,7 +758,7 @@ static void emitInst(X64* x, const WirInst* inst)
 
     case WIR_LOAD_MODULE_VAR:
       loadU16BigEndian(x, RCX, abi->code, inst->operand);
-      load(x, RDX, abi->fn, OFF_FN_MODULE);
+      load(x, RDX, pinned(x, abi->fn, RDX), OFF_FN_MODULE);
       load(x, RDX, RDX, OFF_MODULE_VARIABLES);
       loadIndexed(x, RAX, RDX, RCX, 0);
       storeSlot(x, inst->dst, RAX);
@@ -690,7 +766,7 @@ static void emitInst(X64* x, const WirInst* inst)
 
     case WIR_STORE_MODULE_VAR:
       loadU16BigEndian(x, RCX, abi->code, inst->operand);
-      load(x, RDX, abi->fn, OFF_FN_MODULE);
+      load(x, RDX, pinned(x, abi->fn, RDX), OFF_FN_MODULE);
       load(x, RDX, RDX, OFF_MODULE_VARIABLES);
       loadSlot(x, RAX, inst->src);
       storeIndexed(x, RDX, RCX, 0, RAX);
@@ -817,7 +893,7 @@ static void emitInst(X64* x, const WirInst* inst)
     }
 
     case WIR_END_MODULE:
-      load(x, RAX, abi->fn, OFF_FN_MODULE);
+      load(x, RAX, pinned(x, abi->fn, RAX), OFF_FN_MODULE);
       store(x, abi->vm, OFF_VM_LASTMODULE, RAX);
       movImm(x, RAX, VAL_NULL);
       storeSlot(x, inst->dst, RAX);
@@ -888,6 +964,11 @@ typedef struct
 {
   uint8_t prologSize;
   uint8_t codeOffsets[9];   // End of each prologue instruction.
+
+  // For DWARF CFI: where the shared epilogue starts, the end of each of its
+  // instructions (add rsp, the pops, ret), all from the function start.
+  uint32_t epilogueStart;
+  uint32_t epilogueOffsets[10];
 } Prolog;
 
 static void emitPrologue(X64* x, Prolog* prolog)
@@ -905,13 +986,21 @@ static void emitPrologue(X64* x, Prolog* prolog)
   prolog->prologSize = prolog->codeOffsets[abi->numSaved];
 }
 
-static void emitEpilogue(X64* x)
+static void emitEpilogue(X64* x, Prolog* prolog, uint32_t start)
 {
   const Abi* abi = x->abi;
+  int n = 0;
+  prolog->epilogueStart = here(x) - start;
   // add rsp, imm8
   emit8(x, 0x48); emit8(x, 0x83); emit8(x, 0xC4); emit8(x, (uint8_t)abi->frameAlloc);
-  for (int i = abi->numSaved - 1; i >= 0; i--) pop(x, abi->saved[i]);
+  prolog->epilogueOffsets[n++] = here(x) - start;
+  for (int i = abi->numSaved - 1; i >= 0; i--)
+  {
+    pop(x, abi->saved[i]);
+    prolog->epilogueOffsets[n++] = here(x) - start;
+  }
   emit8(x, 0xC3);
+  prolog->epilogueOffsets[n++] = here(x) - start;
 }
 
 // Windows x64 unwind info (.xdata) and function table entry (.pdata).
@@ -951,11 +1040,131 @@ static void emitUnwind(X64* x, const Prolog* prolog, uint32_t start,
   aotObjectReloc(x->object, AOT_SECTION_PDATA, entry + 8, xdataSymbol, AOT_RELOC_ADDR32NB);
 }
 
+// DWARF call frame information (.eh_frame) ------------------------------------------
+//
+// One CIE for the whole object, written with the first function, then an FDE
+// per function. See the x86-64 psABI and the LSB's .eh_frame description.
+
+#define DW_CFA_advance_loc      0x40
+#define DW_CFA_offset           0x80
+#define DW_CFA_advance_loc1     0x02
+#define DW_CFA_advance_loc2     0x03
+#define DW_CFA_advance_loc4     0x04
+#define DW_CFA_remember_state   0x0A
+#define DW_CFA_restore_state    0x0B
+#define DW_CFA_def_cfa          0x0C
+#define DW_CFA_def_cfa_offset   0x0E
+#define DW_EH_PE_pcrel_sdata4   0x1B
+
+// DWARF numbers of the registers, in this file's register order.
+static const uint8_t dwarfRegister[16] = {
+  0, 2, 1, 3, 7, 6, 4, 5, 8, 9, 10, 11, 12, 13, 14, 15
+};
+
+static void uleb(AotBytes* bytes, uint32_t value)
+{
+  do
+  {
+    uint8_t b = value & 0x7F;
+    value >>= 7;
+    if (value != 0) b |= 0x80;
+    aotBytesByte(bytes, b);
+  } while (value != 0);
+}
+
+static void advanceTo(AotBytes* cfi, uint32_t* at, uint32_t to)
+{
+  uint32_t delta = to - *at;
+  *at = to;
+  if (delta == 0) return;
+  if (delta < 64) aotBytesByte(cfi, (uint8_t)(DW_CFA_advance_loc | delta));
+  else if (delta < 256) { aotBytesByte(cfi, DW_CFA_advance_loc1); aotBytesByte(cfi, (uint8_t)delta); }
+  else if (delta < 65536) { aotBytesByte(cfi, DW_CFA_advance_loc2); aotBytesU16(cfi, (uint16_t)delta); }
+  else { aotBytesByte(cfi, DW_CFA_advance_loc4); aotBytesU32(cfi, delta); }
+}
+
+static void defCfaOffset(AotBytes* cfi, uint32_t offset)
+{
+  aotBytesByte(cfi, DW_CFA_def_cfa_offset);
+  uleb(cfi, offset);
+}
+
+// Pads a CIE or FDE that starts at [start] to a multiple of 8 bytes with
+// DW_CFA_nop, then fills in its length.
+static void finishEntry(AotBytes* eh, size_t start)
+{
+  while ((eh->length - start) % 8 != 0) aotBytesByte(eh, 0);
+  aotBytesPatchU32(eh, start, (uint32_t)(eh->length - start - 4));
+}
+
+static void emitEhFrame(X64* x, const Prolog* prolog, uint32_t start,
+                        uint32_t end)
+{
+  const Abi* abi = x->abi;
+  AotBytes* eh = &x->object->sections[AOT_SECTION_EH_FRAME].bytes;
+
+  if (eh->length == 0)
+  {
+    // CIE: CFA = rsp + 8, return address at CFA - 8.
+    aotBytesU32(eh, 0);                     // Length, patched.
+    aotBytesU32(eh, 0);                     // CIE id.
+    aotBytesByte(eh, 1);                    // Version.
+    aotBytesPut(eh, "zR", 3);               // Augmentation.
+    uleb(eh, 1);                            // Code alignment.
+    aotBytesByte(eh, 0x78);                 // Data alignment: sleb -8.
+    uleb(eh, 16);                           // Return address column (RIP).
+    uleb(eh, 1);                            // Augmentation data length.
+    aotBytesByte(eh, DW_EH_PE_pcrel_sdata4); // FDE address encoding.
+    aotBytesByte(eh, DW_CFA_def_cfa); uleb(eh, dwarfRegister[RSP]); uleb(eh, 8);
+    aotBytesByte(eh, DW_CFA_offset | 16); uleb(eh, 1);
+    finishEntry(eh, 0);
+  }
+
+  size_t fde = eh->length;
+  aotBytesU32(eh, 0);                       // Length, patched.
+  aotBytesU32(eh, (uint32_t)(eh->length));  // Back to the CIE at offset 0.
+  aotObjectReloc(x->object, AOT_SECTION_EH_FRAME, (uint32_t)eh->length,
+                 x->object->sections[AOT_SECTION_TEXT].symbol, AOT_RELOC_PC32);
+  aotBytesU32(eh, start);                   // PC begin (addend: the offset).
+  aotBytesU32(eh, end - start);             // PC range.
+  uleb(eh, 0);                              // No augmentation data.
+
+  uint32_t at = 0;
+  uint32_t cfa = 8;
+  for (int i = 0; i < abi->numSaved; i++)
+  {
+    advanceTo(eh, &at, prolog->codeOffsets[i]);
+    cfa += 8;
+    defCfaOffset(eh, cfa);
+    aotBytesByte(eh, (uint8_t)(DW_CFA_offset | dwarfRegister[abi->saved[i]]));
+    uleb(eh, cfa / 8);
+  }
+  advanceTo(eh, &at, prolog->codeOffsets[abi->numSaved]);
+  uint32_t body = cfa + (uint32_t)abi->frameAlloc;
+  defCfaOffset(eh, body);
+
+  // The shared epilogue sits in the middle of the function: unwind its
+  // steps, then restore the body's rule for the code after the ret.
+  advanceTo(eh, &at, prolog->epilogueStart);
+  aotBytesByte(eh, DW_CFA_remember_state);
+  int n = 0;
+  advanceTo(eh, &at, prolog->epilogueOffsets[n++]);
+  defCfaOffset(eh, cfa);
+  for (int i = abi->numSaved - 1; i >= 0; i--)
+  {
+    advanceTo(eh, &at, prolog->epilogueOffsets[n++]);
+    cfa -= 8;
+    defCfaOffset(eh, cfa);
+  }
+  advanceTo(eh, &at, prolog->epilogueOffsets[n++]);
+  aotBytesByte(eh, DW_CFA_restore_state);
+
+  finishEntry(eh, fde);
+}
+
 bool aotEmitX64(AotObject* object, AotX64Target target, const char* name,
                 const WirFunction* function, const char** error)
 {
-  (void)target;
-
   // Facts the generated code relies on.
   if (VAL_TRUE != VAL_FALSE + 1 || VAL_FALSE != VAL_NULL + 1)
   {
@@ -967,7 +1176,8 @@ bool aotEmitX64(AotObject* object, AotX64Target target, const char* name,
   memset(&x, 0, sizeof(x));
   x.object = object;
   x.code = &object->sections[AOT_SECTION_TEXT].bytes;
-  x.abi = &win64;
+  x.target = target;
+  x.abi = target == AOT_X64_WIN64 ? &win64 : &sysv;
   x.function = function;
   const Abi* abi = x.abi;
 
@@ -977,7 +1187,12 @@ bool aotEmitX64(AotObject* object, AotX64Target target, const char* name,
 
   aotBytesAlign(x.code, 16, 0xCC);
   uint32_t start = here(&x);
-  aotObjectDefine(object, name, AOT_SECTION_TEXT, start, true, true);
+  // Under AOT_X64_SYSV_TEST the body is local and the entry thunk after it
+  // takes the name.
+  char bodyName[160];
+  bool test = target == AOT_X64_SYSV_TEST;
+  snprintf(bodyName, sizeof(bodyName), "%s%s", name, test ? "__body" : "");
+  int symbol = aotObjectDefine(object, bodyName, AOT_SECTION_TEXT, start, !test, true);
 
   Prolog prolog;
   memset(&prolog, 0, sizeof(prolog));
@@ -988,10 +1203,14 @@ bool aotEmitX64(AotObject* object, AotX64Target target, const char* name,
   movReg(&x, abi->fiber, abi->argRegs[1]);
   movReg(&x, abi->frame, abi->argRegs[2]);
   load(&x, RAX, abi->frame, OFF_FRAME_CLOSURE);
-  lea(&x, abi->upvalues, RAX, OFF_CLOSURE_UPVALUES);
-  load(&x, abi->fn, RAX, OFF_CLOSURE_FN);
-  load(&x, abi->code, abi->fn, OFF_FN_CODE);
-  load(&x, abi->constants, abi->fn, OFF_FN_CONSTANTS);
+  lea(&x, RCX, RAX, OFF_CLOSURE_UPVALUES);
+  setPinned(&x, abi->upvalues, RCX);
+  load(&x, RCX, RAX, OFF_CLOSURE_FN);
+  setPinned(&x, abi->fn, RCX);
+  load(&x, RAX, RCX, OFF_FN_CODE);
+  setPinned(&x, abi->code, RAX);
+  load(&x, RAX, RCX, OFF_FN_CONSTANTS);
+  setPinned(&x, abi->constants, RAX);
   load(&x, abi->stack, abi->frame, OFF_FRAME_STACKSTART);
 
   // The shared exits come first so the body only ever jumps back to them.
@@ -999,7 +1218,7 @@ bool aotEmitX64(AotObject* object, AotX64Target target, const char* name,
   x.interpretExit = here(&x);
   movImm(&x, RAX, WREN_AOT_INTERPRET);
   x.epilogue = here(&x);
-  emitEpilogue(&x);
+  emitEpilogue(&x, &prolog, start);
   x.errorExit = here(&x);
   movImm(&x, RAX, WREN_AOT_ERROR);
   jmpTo(&x, x.epilogue);
@@ -1041,7 +1260,32 @@ bool aotEmitX64(AotObject* object, AotX64Target target, const char* name,
     patchTo(&x, x.fixups[i].position, (uint32_t)target);
   }
 
-  if (x.error == NULL) emitUnwind(&x, &prolog, start, end);
+  if (x.error == NULL)
+  {
+    aotObjectSetSize(object, symbol, end - start);
+    if (target == AOT_X64_WIN64) emitUnwind(&x, &prolog, start, end);
+    else if (target == AOT_X64_SYSV) emitEhFrame(&x, &prolog, start, end);
+    else
+    {
+      // Entry thunk: Win64 caller, System V callee. RSI and RDI are
+      // callee-saved in Win64 but not in System V. Our code uses no XMM
+      // register above XMM1, so XMM6-15 need no saving.
+      aotBytesAlign(x.code, 16, 0xCC);
+      aotObjectDefine(object, name, AOT_SECTION_TEXT, here(&x), true, true);
+      push(&x, RSI);
+      push(&x, RDI);
+      emit8(&x, 0x48); emit8(&x, 0x83); emit8(&x, 0xEC); emit8(&x, 8); // sub rsp, 8
+      movReg(&x, RDI, RCX);
+      movReg(&x, RSI, RDX);
+      movReg(&x, RDX, R8);
+      emit8(&x, 0xE8);
+      emit32(&x, start - (here(&x) + 4));
+      emit8(&x, 0x48); emit8(&x, 0x83); emit8(&x, 0xC4); emit8(&x, 8); // add rsp, 8
+      pop(&x, RDI);
+      pop(&x, RSI);
+      emit8(&x, 0xC3);
+    }
+  }
 
   free(x.labels);
   free(x.fixups);
@@ -1051,6 +1295,54 @@ bool aotEmitX64(AotObject* object, AotX64Target target, const char* name,
     return false;
   }
   return true;
+}
+
+void aotX64FinishObject(AotObject* object, AotX64Target target)
+{
+  if (target != AOT_X64_SYSV_TEST) return;
+
+  X64 x;
+  memset(&x, 0, sizeof(x));
+  x.object = object;
+  x.code = &object->sections[AOT_SECTION_TEXT].bytes;
+  x.target = AOT_X64_WIN64;   // So call() reaches the real helper.
+  x.abi = &win64;
+
+  // Helper thunks: System V caller, Win64 callee. Up to six arguments; the
+  // fifth and sixth go on the stack above the shadow space. Win64 preserves
+  // everything System V does.
+  size_t suffixLength = strlen(SYSV_TEST_SUFFIX);
+  int count = object->symbolCount;
+  for (int i = 0; i < count; i++)
+  {
+    AotSymbol* symbol = &object->symbols[i];
+    size_t length = strlen(symbol->name);
+    if (symbol->section != -1 || length <= suffixLength ||
+        strcmp(symbol->name + length - suffixLength, SYSV_TEST_SUFFIX) != 0)
+    {
+      continue;
+    }
+
+    char helper[128];
+    snprintf(helper, sizeof(helper), "%.*s", (int)(length - suffixLength),
+             symbol->name);
+
+    aotBytesAlign(x.code, 16, 0xCC);
+    symbol->section = AOT_SECTION_TEXT;
+    symbol->value = here(&x);
+    symbol->global = false;
+
+    emit8(&x, 0x48); emit8(&x, 0x83); emit8(&x, 0xEC); emit8(&x, 56); // sub rsp, 56
+    store(&x, RSP, 32, R8);
+    store(&x, RSP, 40, R9);
+    movReg(&x, R9, RCX);
+    movReg(&x, R8, RDX);
+    movReg(&x, RDX, RSI);
+    movReg(&x, RCX, RDI);
+    call(&x, helper);   // May grow the symbol table: [symbol] is stale now.
+    emit8(&x, 0x48); emit8(&x, 0x83); emit8(&x, 0xC4); emit8(&x, 56); // add rsp, 56
+    emit8(&x, 0xC3);
+  }
 }
 
 #else // !WREN_NAN_TAGGING
@@ -1063,9 +1355,15 @@ bool aotEmitX64(AotObject* object, AotX64Target target, const char* name,
   return false;
 }
 
-void aotX64WriteLayoutCheck(AotBuffer* out, const char* table)
+void aotX64FinishObject(AotObject* object, AotX64Target target)
 {
-  (void)table;
+  (void)object; (void)target;
+}
+
+void aotX64WriteLayoutCheck(AotBuffer* out, AotX64Target target,
+                            const char* table)
+{
+  (void)target; (void)table;
   aotBufferPrintf(out, "#error \"wren_aot was built without WREN_NAN_TAGGING.\"\n");
 }
 

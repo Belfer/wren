@@ -34,7 +34,8 @@ typedef struct
   int split;
   bool verbose;
   bool dumpWir;
-  bool x64;   // --backend x64: machine code in <output>.obj, glue in <output>.c
+  bool x64;   // --backend x64*: machine code in <output>.obj/.o, glue in <output>.c
+  AotX64Target x64Target;
 
   char** inputs;
   int inputCount;
@@ -59,7 +60,8 @@ static void usage(void)
     "  --split <n>       Spread the native code over n extra files.\n"
     "  --table <name>    Name of the module table (default: wrenAotModules).\n"
     "  --dir <path>      Compile every .wren file under <path>.\n"
-    "  --backend <b>     c (default) or x64 (Windows x64 COFF in <path>.obj).\n"
+    "  --backend <b>     c (default), x64-win64 (COFF in <path>.obj),\n"
+    "                    x64-sysv (ELF in <path>.o), or x64 for the host's.\n"
     "  --dump-wir        Print the WIR of every function to stdout.\n"
     "  --verbose         Report functions that could not be compiled.\n");
 }
@@ -270,7 +272,7 @@ static bool compileModule(const Options* options, const char* path,
       const char* error = NULL;
       if (options->x64)
       {
-        if (aotEmitX64(object, AOT_X64_WIN64, fnName, &function, &error))
+        if (aotEmitX64(object, options->x64Target, fnName, &function, &error))
         {
           aotBufferPrintf(out, "int %s(WrenVM* vm, ObjFiber* fiber, CallFrame* frame);\n",
                           fnName);
@@ -366,7 +368,31 @@ int main(int argc, const char* argv[])
     else if (strcmp(arg, "--backend") == 0 && i + 1 < argc)
     {
       const char* backend = argv[++i];
-      if (strcmp(backend, "x64") == 0) options.x64 = true;
+      if (strcmp(backend, "x64") == 0)
+      {
+        options.x64 = true;
+#ifdef _WIN32
+        options.x64Target = AOT_X64_WIN64;
+#else
+        options.x64Target = AOT_X64_SYSV;
+#endif
+      }
+      else if (strcmp(backend, "x64-win64") == 0)
+      {
+        options.x64 = true;
+        options.x64Target = AOT_X64_WIN64;
+      }
+      else if (strcmp(backend, "x64-sysv") == 0)
+      {
+        options.x64 = true;
+        options.x64Target = AOT_X64_SYSV;
+      }
+      else if (strcmp(backend, "x64-sysv-test") == 0)
+      {
+        // Undocumented: System V code runnable on Windows, for testing.
+        options.x64 = true;
+        options.x64Target = AOT_X64_SYSV_TEST;
+      }
       else if (strcmp(backend, "c") != 0)
       {
         fprintf(stderr, "wren_aot: unknown backend '%s'\n", backend);
@@ -407,7 +433,7 @@ int main(int argc, const char* argv[])
   int chunkCount = options.split > 0 ? options.split : 1;
   AotBuffer* chunks = (AotBuffer*)calloc(chunkCount, sizeof(AotBuffer));
   for (int c = 0; c < chunkCount; c++) aotBufferPrintf(&chunks[c], "%s", fileHeader);
-  if (options.x64) aotX64WriteLayoutCheck(&chunks[0], options.table);
+  if (options.x64) aotX64WriteLayoutCheck(&chunks[0], options.x64Target, options.table);
 
   AotBuffer table;
   memset(&table, 0, sizeof(table));
@@ -473,8 +499,10 @@ int main(int argc, const char* argv[])
 
   if (options.x64)
   {
-    snprintf(path, sizeof(path), "%s.obj", options.output);
-    if (!aotWriteCoff(&object, path))
+    aotX64FinishObject(&object, options.x64Target);
+    bool coff = options.x64Target != AOT_X64_SYSV;
+    snprintf(path, sizeof(path), "%s.%s", options.output, coff ? "obj" : "o");
+    if (!(coff ? aotWriteCoff(&object, path) : aotWriteElf(&object, path)))
     {
       fprintf(stderr, "wren_aot: cannot write '%s'\n", path);
       ok = false;

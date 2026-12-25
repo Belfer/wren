@@ -100,6 +100,7 @@ endif
 
 OBJECTS :=
 
+OBJECTS += $(OBJDIR)/wren_aot.o
 OBJECTS += $(OBJDIR)/wren_compiler.o
 OBJECTS += $(OBJDIR)/wren_core.o
 OBJECTS += $(OBJDIR)/wren_debug.o
@@ -174,6 +175,9 @@ $(OBJDIR)/wren_opt_meta.o: ../../src/optional/wren_opt_meta.c
 	@echo $(notdir $<)
 	$(SILENT) $(CC) $(ALL_CFLAGS) $(FORCE_INCLUDE) -o "$@" -MF "$(@:%.o=%.d)" -c "$<"
 $(OBJDIR)/wren_opt_random.o: ../../src/optional/wren_opt_random.c
+	@echo $(notdir $<)
+	$(SILENT) $(CC) $(ALL_CFLAGS) $(FORCE_INCLUDE) -o "$@" -MF "$(@:%.o=%.d)" -c "$<"
+$(OBJDIR)/wren_aot.o: ../../src/vm/wren_aot.c
 	@echo $(notdir $<)
 	$(SILENT) $(CC) $(ALL_CFLAGS) $(FORCE_INCLUDE) -o "$@" -MF "$(@:%.o=%.d)" -c "$<"
 $(OBJDIR)/wren_compiler.o: ../../src/vm/wren_compiler.c

@@ -31,8 +31,14 @@ typedef enum
   AOT_RELOC_REL32,
   // 32-bit address of the symbol relative to the image base (Windows unwind
   // tables).
-  AOT_RELOC_ADDR32NB
+  AOT_RELOC_ADDR32NB,
+  // 32-bit offset from the field itself to the symbol (ELF .eh_frame).
+  AOT_RELOC_PC32
 } AotRelocKind;
+
+// A relocation's addend is whatever the field holds when the object is
+// written (0 for calls, a function's offset for section-relative ones). Each
+// writer turns that into its format's convention.
 
 typedef struct
 {
@@ -46,6 +52,7 @@ typedef enum
   AOT_SECTION_TEXT,
   AOT_SECTION_XDATA,   // Windows x64 unwind info.
   AOT_SECTION_PDATA,   // Windows x64 function table.
+  AOT_SECTION_EH_FRAME,// DWARF call frame information (ELF).
   AOT_SECTION_COUNT
 } AotSectionKind;
 
@@ -63,6 +70,7 @@ typedef struct
   char* name;
   int section;   // AotSectionKind, or -1 for an undefined (external) symbol.
   uint32_t value;
+  uint32_t size;   // Of a function, or 0.
   bool global;
   bool isFunction;
   bool isSection;
@@ -83,6 +91,8 @@ void aotObjectFree(AotObject* object);
 int aotObjectDefine(AotObject* object, const char* name, AotSectionKind section,
                     uint32_t value, bool global, bool isFunction);
 
+void aotObjectSetSize(AotObject* object, int symbol, uint32_t size);
+
 // Returns the undefined symbol [name], adding it the first time.
 int aotObjectExternal(AotObject* object, const char* name);
 
@@ -90,6 +100,11 @@ void aotObjectReloc(AotObject* object, AotSectionKind section, uint32_t offset,
                     int symbol, AotRelocKind kind);
 
 // Writes [object] as an AMD64 COFF object file. Returns false on I/O errors.
+// The .eh_frame section is left out.
 bool aotWriteCoff(const AotObject* object, const char* path);
+
+// Writes [object] as an x86-64 ELF64 relocatable object. The .xdata and .pdata
+// sections are left out.
+bool aotWriteElf(const AotObject* object, const char* path);
 
 #endif

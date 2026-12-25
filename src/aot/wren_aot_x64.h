@@ -14,8 +14,13 @@
 
 typedef enum
 {
-  AOT_X64_WIN64,
-  // AOT_X64_SYSV: milestone 4.
+  AOT_X64_WIN64,   // Windows x64 calling convention, COFF unwind tables.
+  AOT_X64_SYSV,    // System V AMD64 (Linux), DWARF .eh_frame.
+
+  // For testing the System V code on Windows: System V function bodies, with
+  // Win64 thunks around them (an entry thunk per function, and one per helper
+  // the code calls). Written as COFF, without unwind tables.
+  AOT_X64_SYSV_TEST
 } AotX64Target;
 
 // Emits [function] as the global function [name] into [object]. Returns false,
@@ -23,8 +28,13 @@ typedef enum
 bool aotEmitX64(AotObject* object, AotX64Target target, const char* name,
                 const WirFunction* function, const char** error);
 
+// Adds what the object needs once every function is in it (the helper
+// thunks of AOT_X64_SYSV_TEST).
+void aotX64FinishObject(AotObject* object, AotX64Target target);
+
 // Writes C declarations that fail to compile if the host's VM layout differs
 // from the one the machine code was generated for.
-void aotX64WriteLayoutCheck(AotBuffer* out, const char* table);
+void aotX64WriteLayoutCheck(AotBuffer* out, AotX64Target target,
+                            const char* table);
 
 #endif

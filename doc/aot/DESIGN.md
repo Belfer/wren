@@ -564,3 +564,74 @@ second, against minutes of MSVC time for the C backend's 11 MB of C.
 - Milestone 4: the System V ABI entry and an ELF writer, then CI on Linux.
 - Milestone 5: slots in registers between resume points, direct native
   calls, inline caches.
+
+## 14. Milestone 4: status
+
+The x64 backend now targets System V (Linux) as well as Windows:
+
+    wren_aot --backend x64        # the host's convention
+    wren_aot --backend x64-win64  # COFF <out>.obj
+    wren_aot --backend x64-sysv   # ELF <out>.o
+
+### What changed
+
+- **ABI table.** System V has six callee-saved registers where Win64 has
+  eight, and RSI/RDI carry arguments. The `Abi` table can now keep a pinned
+  value in a spill slot of the native frame (`SPILL(n)`), and every use of
+  such a value goes through `pinned()`. On System V, `vm`, `fiber`, `frame`,
+  the stack, the bytecode and the constants stay in RBX, R12, R13, R14, R15
+  and RBP. The `ObjFn` (used only to reach the module: module variables,
+  classes, methods) and the upvalue array live in spill slots. Helpers take at most six
+  arguments, so System V needs no stack arguments.
+- **ELF writer** (`aotWriteElf` in `wren_aot_obj.c`): an ELF64 relocatable
+  object with `.text`, `.eh_frame`, RELA relocations (`R_X86_64_PLT32` for
+  helper calls, `R_X86_64_PC32` in `.eh_frame`), a symbol table with
+  function sizes, and `.note.GNU-stack`. The object model's relocations
+  carry their addend in the field, and each writer converts it.
+- **Unwind info.** Every System V function gets a DWARF FDE in `.eh_frame`
+  (one CIE per object). The shared epilogue sits in the middle of the
+  function, so its CFI is bracketed by `DW_CFA_remember_state` /
+  `DW_CFA_restore_state`. Win64 keeps `.xdata`/`.pdata`.
+- **Glue check.** The glue file now also checks the compiler's target (Win64
+  or x86-64 System V), the size of `numFrames` and `debugLineHook`, as well
+  as the offsets.
+- **Builds.** `wren_test_aot_x64` builds on Linux too, linking
+  `build/aot_x64/aot_tests.o`. `projects/make` (Linux) is regenerated, which
+  also adds `wren_aot.c` and the debugger API test. They had been missing
+  from the Linux build since milestones 1 and 2. `.travis.sh`, which the
+  GitHub workflow runs, now runs the AOT suites and coverage for both
+  backends on Linux, in Debug and Release.
+
+### How it was tested without Linux
+
+This machine has no Linux toolchain, so testing was in three parts:
+
+1. **System V code on Windows.** The hidden target `--backend
+   x64-sysv-test` emits exactly the System V function bodies, plus thunks
+   at the two ABI edges: a Win64 entry thunk per function that moves the
+   arguments into RDI/RSI/RDX and saves RSI/RDI, and one thunk per helper
+   that moves System V arguments into Win64 registers and stack slots. The
+   result links into `wren_test_aot_x64` on Windows (run the tool by hand
+   into `build/aot_x64`, then build the project with
+   `PreBuildEventUseInBuild=false`). It passes all 867 tests, and coverage
+   matches the other backends, so the register assignment, spill slots,
+   argument passing and stack alignment of the System V code are exercised
+   by the whole suite.
+2. **The ELF file.** A structural check, written for this, of the object
+   for the whole test suite: headers and section layout, symbol order and
+   binding, function sizes, that every text relocation is a PLT32 on the
+   rel32 of a `call` to a helper, and a full decode of `.eh_frame`. It
+   checks that each of the 2,608 FDEs covers its function and that the CFA
+   at each prologue step matches the instruction bytes. It finds no errors.
+3. **Linux itself:** linking with GNU ld, running the suite, and gcc
+   compiling the C backend's output. This happens in CI and has not run yet.
+
+### Results (Windows 10, VS 2022)
+
+- Win64 backend, after the refactor: 867/867, coverage unchanged.
+- System V code via `x64-sysv-test`: 867/867, 2,525 functions attached, 0
+  rejected, 18 intended fallbacks.
+- C backend on the `64bit-no-nan-tagging` platform (which CI also builds):
+  867/867, coverage unchanged.
+- Linux: pending the first CI run. The workflow runs on pushes and pull
+  requests to `main`, or by hand (`workflow_dispatch`) on any branch.

@@ -179,9 +179,11 @@ project "wren_test_aot"
   }
 
 -- The test runner with the test suite compiled by the x64 backend: machine
--- code in build/aot_x64/aot_tests.obj, glue in aot_tests.c. Windows x64 only
--- for now, and the code assumes NaN tagging.
-if os.target() == "windows" then
+-- code in build/aot_x64/aot_tests.obj (Windows, COFF) or aot_tests.o (Linux,
+-- ELF), glue in aot_tests.c. x64 only, and the code assumes NaN tagging.
+--   python util/test.py --suffix=_aot_x64
+local aotObject = os.target() == "windows" and "aot_tests.obj" or "aot_tests.o"
+if os.target() == "windows" or os.target() == "linux" then
 project "wren_test_aot_x64"
   kind "ConsoleApp"
   language "C"
@@ -211,7 +213,7 @@ project "wren_test_aot_x64"
     "../../src/vm"
   }
 
-  linkoptions { "\"%{wks.location}/../../build/aot_x64/aot_tests.obj\"" }
+  linkoptions { "\"%{wks.location}/../../build/aot_x64/" .. aotObject .. "\"" }
 
   prebuildcommands {
     "{MKDIR} \"%{wks.location}/../../build/aot_x64\"",
