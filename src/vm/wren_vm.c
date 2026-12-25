@@ -2321,9 +2321,4 @@ Value wrenAotGetModuleVariable(WrenVM* vm, ObjModule* module, Value name)
   return getModuleVariable(vm, module, name);
 }
 
-bool wrenAotLineHook(WrenVM* vm, ObjFiber* fiber, ObjFn* fn, uint8_t* ip)
-{
-  return debugLineHook(vm, fiber, fn, ip);
-}
-
 #endif // WREN_AOT

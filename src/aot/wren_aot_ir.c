@@ -233,6 +233,34 @@ static bool analyse(Analysis* a)
   return ok;
 }
 
+// Which Num operator, if any, a call of [symbol] with [argc] slots (receiver
+// included) is.
+static WirNumOp classifyNumOp(const WirOptions* options, int symbol, int argc)
+{
+  static const struct { const char* name; int argc; WirNumOp op; } ops[] = {
+    { "+(_)", 2, WIR_NUM_ADD }, { "-(_)", 2, WIR_NUM_SUB },
+    { "*(_)", 2, WIR_NUM_MUL }, { "/(_)", 2, WIR_NUM_DIV },
+    { "%(_)", 2, WIR_NUM_MOD }, { "<(_)", 2, WIR_NUM_LT },
+    { ">(_)", 2, WIR_NUM_GT }, { "<=(_)", 2, WIR_NUM_LE },
+    { ">=(_)", 2, WIR_NUM_GE }, { "==(_)", 2, WIR_NUM_EQ },
+    { "!=(_)", 2, WIR_NUM_NE }, { "&(_)", 2, WIR_NUM_AND },
+    { "|(_)", 2, WIR_NUM_OR }, { "^(_)", 2, WIR_NUM_XOR },
+    { "<<(_)", 2, WIR_NUM_SHL }, { ">>(_)", 2, WIR_NUM_SHR },
+    { "-", 1, WIR_NUM_NEG }, { "~", 1, WIR_NUM_NOT },
+  };
+
+  if (options->vm == NULL) return WIR_NUM_NONE;
+  SymbolTable* names = &options->vm->methodNames;
+  if (symbol < 0 || symbol >= names->count) return WIR_NUM_NONE;
+  const char* name = names->data[symbol]->value;
+
+  for (size_t i = 0; i < sizeof(ops) / sizeof(ops[0]); i++)
+  {
+    if (ops[i].argc == argc && strcmp(ops[i].name, name) == 0) return ops[i].op;
+  }
+  return WIR_NUM_NONE;
+}
+
 static WirInst* add(WirFunction* f, WirOpcode op)
 {
   if (f->count == f->capacity)
@@ -256,7 +284,6 @@ static bool checkSlot(Analysis* a, int slot, int depth)
 static bool lower(Analysis* a, const WirOptions* options, WirFunction* f)
 {
   ObjFn* fn = a->fn;
-  int previousLine = -1;
 
   for (int index = 0; index < a->count; index++)
   {
@@ -268,9 +295,6 @@ static bool lower(Analysis* a, const WirOptions* options, WirFunction* f)
     int line = offset < fn->debug->sourceLines.count
              ? fn->debug->sourceLines.data[offset] : 0;
 
-    bool isLinePoint = options->debugHooks &&
-        (line != previousLine || a->isTarget[index] || a->isResume[index]);
-    previousLine = line;
 
     WirInst* inst;
     if (op >= CODE_LOAD_LOCAL_0 && op <= CODE_LOAD_LOCAL_8)
@@ -288,6 +312,7 @@ static bool lower(Analysis* a, const WirOptions* options, WirFunction* f)
       inst->argc = argc;
       inst->operand = offset + 1;
       if (isSuper(op)) inst->index = u16(a, offset + 3);
+      else inst->numOp = classifyNumOp(options, u16(a, offset + 1), argc);
     }
     else
     {
@@ -466,8 +491,7 @@ static bool lower(Analysis* a, const WirOptions* options, WirFunction* f)
     inst->line = line;
     inst->depth = depth;
     inst->isTarget = a->isTarget[index];
-    inst->isLinePoint = isLinePoint;
-    inst->isResume = a->isResume[index] || isLinePoint;
+    inst->isResume = a->isResume[index];
   }
 
   return true;

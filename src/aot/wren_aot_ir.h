@@ -72,9 +72,24 @@ typedef enum
   WIR_NOP
 } WirOpcode;
 
+// Calls to Num operators get an inline fast path when the operands are Nums.
+// Num can't be subclassed or reopened, so these methods are always the core
+// primitives, and the fast path computes exactly what they would.
+typedef enum
+{
+  WIR_NUM_NONE,
+  WIR_NUM_ADD, WIR_NUM_SUB, WIR_NUM_MUL, WIR_NUM_DIV, WIR_NUM_MOD,
+  WIR_NUM_LT, WIR_NUM_GT, WIR_NUM_LE, WIR_NUM_GE, WIR_NUM_EQ, WIR_NUM_NE,
+  WIR_NUM_AND, WIR_NUM_OR, WIR_NUM_XOR, WIR_NUM_SHL, WIR_NUM_SHR,
+  WIR_NUM_NEG, WIR_NUM_NOT
+} WirNumOp;
+
 typedef struct
 {
   WirOpcode op;
+
+  // For WIR_CALL: the Num operator it calls, if any.
+  WirNumOp numOp;
 
   // The bytecode instruction this came from, and the one after it.
   int offset;
@@ -96,10 +111,8 @@ typedef struct
   // Something jumps here, so the backend needs a label.
   bool isTarget;
   // Native code can be entered here (start, after a call that can change
-  // frames, debug line points). The backend needs a label and an entry.
+  // frames). The backend needs a label and an entry.
   bool isResume;
-  // The debugger's line hook runs before this instruction.
-  bool isLinePoint;
 } WirInst;
 
 typedef struct
@@ -116,8 +129,9 @@ typedef struct
 
 typedef struct
 {
-  // Emit line-hook checks so the debugger can stop in native code.
-  bool debugHooks;
+  // The VM the function was compiled in, to look up method names. Without
+  // it, calls get no Num fast paths.
+  WrenVM* vm;
 } WirOptions;
 
 // Lowers [fn]. Check [result->error] before using it.

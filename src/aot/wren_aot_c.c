@@ -3,6 +3,67 @@
 // Each WIR op becomes a few lines of C using the WREN_AOT_* building blocks in
 // wren_aot.h, which match what the interpreter does for the same instruction.
 
+// The C expression each Num operator computes from x (the receiver) and y
+// (the argument), matching the core primitive.
+static const char* numExpression(WirNumOp op)
+{
+  switch (op)
+  {
+    case WIR_NUM_ADD: return "NUM_VAL(x + y)";
+    case WIR_NUM_SUB: return "NUM_VAL(x - y)";
+    case WIR_NUM_MUL: return "NUM_VAL(x * y)";
+    case WIR_NUM_DIV: return "NUM_VAL(x / y)";
+    case WIR_NUM_MOD: return "NUM_VAL(fmod(x, y))";
+    case WIR_NUM_LT:  return "BOOL_VAL(x < y)";
+    case WIR_NUM_GT:  return "BOOL_VAL(x > y)";
+    case WIR_NUM_LE:  return "BOOL_VAL(x <= y)";
+    case WIR_NUM_GE:  return "BOOL_VAL(x >= y)";
+    case WIR_NUM_EQ:  return "BOOL_VAL(x == y)";
+    case WIR_NUM_NE:  return "BOOL_VAL(x != y)";
+    case WIR_NUM_AND: return "NUM_VAL((uint32_t)x & (uint32_t)y)";
+    case WIR_NUM_OR:  return "NUM_VAL((uint32_t)x | (uint32_t)y)";
+    case WIR_NUM_XOR: return "NUM_VAL((uint32_t)x ^ (uint32_t)y)";
+    case WIR_NUM_SHL: return "NUM_VAL((uint32_t)x << (uint32_t)y)";
+    case WIR_NUM_SHR: return "NUM_VAL((uint32_t)x >> (uint32_t)y)";
+    case WIR_NUM_NEG: return "NUM_VAL(-x)";
+    case WIR_NUM_NOT: return "NUM_VAL(~(uint32_t)x)";
+    case WIR_NUM_NONE: break;
+  }
+  return NULL;
+}
+
+// Emits "if (operands are Nums) { result } else" ahead of the normal call, so
+// the call only runs when the fast path doesn't apply.
+static void emitNumFastPath(AotBuffer* out, const WirInst* inst)
+{
+  const char* expression = numExpression(inst->numOp);
+  int receiver = inst->base;
+
+  if (inst->argc == 2)
+  {
+    aotBufferPrintf(out,
+                    "  if (IS_NUM(S[%d]) && IS_NUM(S[%d]))\n"
+                    "  {\n"
+                    "    double x = WREN_AOT_NUM(%d), y = WREN_AOT_NUM(%d);\n"
+                    "    S[%d] = %s;\n"
+                    "  }\n"
+                    "  else\n",
+                    receiver, receiver + 1, receiver, receiver + 1,
+                    receiver, expression);
+  }
+  else
+  {
+    aotBufferPrintf(out,
+                    "  if (IS_NUM(S[%d]))\n"
+                    "  {\n"
+                    "    double x = WREN_AOT_NUM(%d);\n"
+                    "    S[%d] = %s;\n"
+                    "  }\n"
+                    "  else\n",
+                    receiver, receiver, receiver, expression);
+  }
+}
+
 static void emitInst(AotBuffer* out, const WirInst* inst)
 {
   int d = inst->depth;
@@ -74,6 +135,7 @@ static void emitInst(AotBuffer* out, const WirInst* inst)
       break;
 
     case WIR_CALL:
+      if (inst->numOp != WIR_NUM_NONE) emitNumFastPath(out, inst);
       aotBufferPrintf(out, "  WREN_AOT_CALL(%d, %d, %d, %d, %d, NULL);\n",
                       inst->next, d, inst->base, inst->argc, inst->operand);
       break;
@@ -207,6 +269,7 @@ void aotEmitC(AotBuffer* out, const char* name, const WirFunction* function)
                   "static int %s(WrenVM* vm, ObjFiber* fiber, CallFrame* frame)\n"
                   "{\n"
                   "  WREN_AOT_BEGIN();\n"
+                  "  WREN_AOT_DEBUG_CHECK();\n"
                   "  switch (WREN_AOT_IP())\n"
                   "  {\n", name);
 
@@ -229,10 +292,6 @@ void aotEmitC(AotBuffer* out, const char* name, const WirFunction* function)
     if (inst->isTarget || inst->isResume)
     {
       aotBufferPrintf(out, "L%d:;\n", inst->offset);
-    }
-    if (inst->isLinePoint)
-    {
-      aotBufferPrintf(out, "  WREN_AOT_LINE(%d, %d);\n", inst->offset, inst->depth);
     }
     aotBufferPrintf(out, "  // %d: %s (line %d)\n",
                     inst->offset, wirOpcodeName(inst->op), inst->line);

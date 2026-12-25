@@ -30,6 +30,13 @@ if platform.system() == 'Windows':
 STATS = re.compile(r'\[aot\] modules=(\d+) functions=(\d+) rejected=(\d+) '
                    r'entries=(\d+) fallbacks=(\d+)')
 
+# Tests where native code is meant to hand frames to the interpreter: while the
+# debugger's line hook is on, the interpreter runs the frames (see
+# WREN_AOT_DEBUG_CHECK in src/vm/wren_aot.h).
+EXPECTED_FALLBACKS = {
+  'test/api/debugger.wren',
+}
+
 env = dict(environ)
 env['WREN_AOT_STATS'] = '1'
 
@@ -63,7 +70,7 @@ for path in tests:
   for i in range(5):
     totals[i] += values[i]
   modules, functions, rejected, entries, fallbacks = values
-  if rejected or fallbacks:
+  if rejected or (fallbacks and path not in EXPECTED_FALLBACKS):
     problems.append((path, 'rejected=%d fallbacks=%d' % (rejected, fallbacks)))
   if entries == 0:
     no_native.append(path)

@@ -30,7 +30,6 @@ typedef struct
   const char* output;
   const char* table;
   int split;
-  bool debugHooks;
   bool verbose;
   bool dumpWir;
 
@@ -57,8 +56,6 @@ static void usage(void)
     "  --split <n>       Spread the native code over n extra files.\n"
     "  --table <name>    Name of the module table (default: wrenAotModules).\n"
     "  --dir <path>      Compile every .wren file under <path>.\n"
-    "  --debug-hooks     Emit line-hook checks so the debugger can stop in\n"
-    "                    native code.\n"
     "  --dump-wir        Print the WIR of every function to stdout.\n"
     "  --verbose         Report functions that could not be compiled.\n");
 }
@@ -191,11 +188,11 @@ static void dumpWir(const char* path, int index, const WirFunction* function)
   for (int i = 0; i < function->count; i++)
   {
     const WirInst* inst = &function->insts[i];
-    printf("  %c%c%c %4d  d=%-3d %-18s dst=%d src=%d base=%d argc=%d "
+    printf("  %c%c %4d  d=%-3d %-18s num=%d dst=%d src=%d base=%d argc=%d "
            "index=%d operand=%d target=%d\n",
            inst->isTarget ? 'T' : ' ', inst->isResume ? 'R' : ' ',
-           inst->isLinePoint ? 'L' : ' ', inst->offset, inst->depth,
-           wirOpcodeName(inst->op), inst->dst, inst->src, inst->base,
+           inst->offset, inst->depth,
+           wirOpcodeName(inst->op), (int)inst->numOp, inst->dst, inst->src, inst->base,
            inst->argc, inst->index, inst->operand, inst->target);
   }
 }
@@ -235,7 +232,8 @@ static bool compileModule(const Options* options, const char* path,
   wrenAotCollectFunctions(closure->fn, fns, count);
 
   WirOptions wirOptions;
-  wirOptions.debugHooks = options->debugHooks;
+  memset(&wirOptions, 0, sizeof(wirOptions));
+  wirOptions.vm = vm;
 
   bool* compiled = (bool*)calloc(count, sizeof(bool));
   unsigned long long* hashes =
@@ -336,7 +334,6 @@ int main(int argc, const char* argv[])
     else if (strcmp(arg, "--table") == 0 && i + 1 < argc) options.table = argv[++i];
     else if (strcmp(arg, "--split") == 0 && i + 1 < argc) options.split = atoi(argv[++i]);
     else if (strcmp(arg, "--dir") == 0 && i + 1 < argc) addDirectory(&options, argv[++i]);
-    else if (strcmp(arg, "--debug-hooks") == 0) options.debugHooks = true;
     else if (strcmp(arg, "--dump-wir") == 0) options.dumpWir = true;
     else if (strcmp(arg, "--verbose") == 0) options.verbose = true;
     else if (strcmp(arg, "--help") == 0 || strcmp(arg, "-h") == 0)

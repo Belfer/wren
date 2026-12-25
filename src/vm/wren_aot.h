@@ -16,6 +16,8 @@
 
 #if WREN_AOT
 
+#include <math.h>
+
 #include "wren_value.h"
 #include "wren_vm.h"
 
@@ -33,7 +35,8 @@ typedef enum
   WREN_AOT_ERROR,
   // Interpret this frame from frame->ip.
   WREN_AOT_INTERPRET,
-  // The debugger's line hook asked to stop at frame->ip.
+  // Reserved: suspend at frame->ip for the debugger. Native code currently
+  // leaves line hooks to the interpreter (see WREN_AOT_DEBUG_CHECK).
   WREN_AOT_SUSPEND,
   // The fiber finished with no caller. Its result is in fiber->stack[0].
   WREN_AOT_DONE
@@ -103,7 +106,6 @@ void wrenAotBindMethod(WrenVM* vm, bool isStatic, int symbol,
                        ObjModule* module, ObjClass* classObj, Value method);
 Value wrenAotImportModule(WrenVM* vm, Value name);
 Value wrenAotGetModuleVariable(WrenVM* vm, ObjModule* module, Value name);
-bool wrenAotLineHook(WrenVM* vm, ObjFiber* fiber, ObjFn* fn, uint8_t* ip);
 
 // Building blocks for generated C --------------------------------------------
 //
@@ -134,6 +136,7 @@ bool wrenAotLineHook(WrenVM* vm, ObjFiber* fiber, ObjFn* fn, uint8_t* ip);
 #define WREN_AOT_U16(off) ((int)((code[off] << 8) | code[(off) + 1]))
 
 #define WREN_AOT_FIELDS(value) (AS_INSTANCE(value)->fields)
+#define WREN_AOT_NUM(slot)     AS_NUM(S[slot])
 #define WREN_AOT_MODVARS()     (fn->module->variables.data)
 
 #define WREN_AOT_CALL(next, depth, base, argc, symbolOff, classObj)            \
@@ -146,24 +149,21 @@ bool wrenAotLineHook(WrenVM* vm, ObjFiber* fiber, ObjFn* fn, uint8_t* ip);
                                WREN_AOT_U16(symbolOff), (classObj));           \
       if (aotStatus_ != WREN_AOT_CONTINUE) return aotStatus_;                  \
       WREN_AOT_RELOAD();                                                       \
+      WREN_AOT_DEBUG_CHECK();                                                  \
     } while (false)
 
 #define WREN_AOT_CHECK_ERROR()                                                 \
     do { if (wrenHasError(fiber)) return WREN_AOT_ERROR; } while (false)
 
-// The debugger's line hook, at a point where the interpreter could stop.
-#define WREN_AOT_LINE(off, depth)                                              \
+// While the debugger's line hook is on, native code hands its frame to the
+// interpreter, which owns the hook, so line stops, stepping and suspend/resume
+// behave exactly as they do for interpreted code. The hook can only change
+// while the VM is outside native code (in the host, a foreign method or a
+// callee), so native code checks on entry and after each call.
+#define WREN_AOT_DEBUG_CHECK()                                                 \
     do                                                                         \
     {                                                                          \
-      if (vm->debugLineHook)                                                   \
-      {                                                                        \
-        WREN_AOT_SAVE(off);                                                    \
-        WREN_AOT_SYNC(depth);                                                  \
-        if (wrenAotLineHook(vm, fiber, fn, (uint8_t*)code + (off)))            \
-        {                                                                      \
-          return WREN_AOT_SUSPEND;                                             \
-        }                                                                      \
-      }                                                                        \
+      if (vm->debugLineHook) return WREN_AOT_INTERPRET;                        \
     } while (false)
 
 #endif // WREN_AOT

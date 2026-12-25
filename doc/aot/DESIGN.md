@@ -1,7 +1,7 @@
 # Wren AOT compiler: design
 
-Status: design agreed; milestone 1 done (see section 11). Branch `aot`, based
-on `debugger-hooks` (f2e6a12f).
+Status: design agreed; milestones 1 and 2 done (sections 11 and 12). Branch
+`aot`, based on `debugger-hooks` (f2e6a12f).
 
 ## 1. Summary
 
@@ -215,7 +215,7 @@ compiled at all.
 `wren_aot` is a new command-line program that links the VM:
 
 ```
-wren_aot [--backend=c|x64] [--debug-hooks] -o out.aot.c module.wren [more.wren ...]
+wren_aot [--backend=c|x64] -o out module.wren [more.wren ...]
 ```
 
 It compiles each module with `wrenCompileSource` (no code runs), walks the
@@ -243,8 +243,8 @@ The front half is shared by every backend:
 1. **Decode** the bytecode into instructions (offset, opcode, operands, line).
 2. **Analyse.** Build basic blocks from the jump targets, compute the static
    stack depth at each instruction, check that merges agree, and mark
-   *resume points* (start, after every instruction that can change frames,
-   line starts when debug hooks are on).
+   *resume points* (start, and after every instruction that can change
+   frames).
 3. **Lower** to WIR: a short, typed op list per function in terms of abstract
    *slots* (`stackStart[i]`) and temporaries, not the stack machine:
 
@@ -253,7 +253,7 @@ The front half is shared by every backend:
    - control: `LABEL`, `JUMP`, `BRANCH_FALSY slot`, `RESUME off` (re-entry label)
    - runtime: `CALL sym, base, argc, resume`, `SUPERCALL`, `CLOSURE`,
      `RUNTIME helper(args)` for class, method and import ops
-   - exits: `EXIT status, ip` (error, interpret, suspend), `LINE line, ip`
+   - exits: `EXIT status, ip` (error, interpret)
 
    Each backend decides how to emit a WIR op: C text, x64 bytes, or aarch64
    bytes. It also decides how to keep slots in registers between resume points
@@ -266,29 +266,31 @@ table. Nothing in the front half changes.
 
 ## 7. Debugger hooks under AOT
 
-They keep working, as long as the output was built with `--debug-hooks` (the
-default for debug builds of the host):
+They keep working with every AOT build, with no special flag. (Milestone 2
+replaced the original plan of per-line checks in native code; see section 12.)
 
-- **Line hook.** At each resume point that starts a new line, native code
-  checks `vm->debugLineHook`. If it is on, native code saves `frame->ip` and
-  calls the same `debugLineHook` function the interpreter uses. If the host
-  asks to stop, it returns `AOT_SUSPEND`. The check is one load and branch per
-  line when the hook is off.
-- **Suspend/resume.** `wrenDebugResume` re-enters `runInterpreter`, which
-  calls the native function. The saved `frame->ip` is a resume point, so
-  execution continues on the right line.
+- **Line hook.** While `vm->debugLineHook` is on, native code hands its frame
+  to the interpreter (`WREN_AOT_DEBUG_CHECK`), which owns the hook. The hook
+  can only change while the VM is outside native code (in the host, a foreign
+  method or a callee), so native code checks on entry and after each call. At
+  both points native state equals interpreter state, so the interpreter
+  continues from the same `frame->ip` and reports the same lines in the same
+  order. When the hook is off this costs one predictable branch per entry and
+  per call.
+- **Suspend/resume.** Stops happen in the interpreter, so `wrenDebugResume`
+  works as before. Frames further up still run native code until the next
+  time they are entered.
 - **Error hook.** Unchanged, because errors go through the loop's
-  `RUNTIME_ERROR` path.
+  `RUNTIME_ERROR` path. A native frame that hits an uncaught error suspends
+  there and finishes the error on resume.
 - **Locals and upvalues.** Locals are the same stack slots and upvalues the
   same objects, so the `FnDebug` names and live ranges still describe them.
-  Once register allocation exists, every slot will be written back to the
-  stack at each resume point, so a stopped frame still shows correct values.
+  Once register allocation exists, slots must be written back at every point
+  where native code can hand over, which the resume points already mark.
 
-Limitation: without `--debug-hooks` there are no line checks in native code,
-so line breakpoints and stepping skip AOT-compiled functions (they still stop
-in interpreted ones). Errors, stack traces and locals at an error still work.
-A debugger host can also just not register AOT modules while debugging, so
-everything runs interpreted.
+The cost: code runs interpreted while the line hook is on. That is the usual
+trade for stepping a debug build, and the hook is normally on only while a
+debugger is attached.
 
 ## 8. Testing
 
@@ -315,9 +317,9 @@ everything runs interpreted.
    `test/language/assignment`, `test/core/number`, `test/language/while`)
    run with no interpreter fallback in their compiled functions.
 2. **C backend, full opcode set.** Fields, upvalues and closures, `SUPER_n`,
-   `RETURN`, constructors, classes and methods, imports, debug-hook line checks
-   with suspend/resume verified against a test host. No fallback left except
-   for unknown resume points. `Num` fast paths for arithmetic and comparison.
+   `RETURN`, constructors, classes and methods, imports (all done in milestone
+   1), debugger hooks with suspend/resume verified against a test host, and
+   `Num` fast paths for arithmetic and comparison.
 3. **x64 backend (Windows x64).** In-tree encoder and COFF writer for the WIR
    subset of milestone 1, then of milestone 2. The C backend's output is the
    reference.
@@ -396,9 +398,10 @@ refuses and for unknown resume points.
 
 ### Not done yet
 
-- The `--debug-hooks` line checks are generated but not yet tested against a
-  host that sets breakpoints (milestone 2, with a test host or ImWren).
-- No `Num` fast paths, inline caches or direct native-to-native calls.
+- Debugger hooks under AOT had not been tested against a host (done in
+  milestone 2).
+- No `Num` fast paths (done in milestone 2), inline caches or direct
+  native-to-native calls.
 - Only the C backend exists. x64 is milestone 3.
 
 ### Using it in a host
@@ -425,3 +428,51 @@ To run the test suite through native code:
 python util/test.py --suffix=_aot
 python util/aot_coverage.py
 ```
+
+## 12. Milestone 2: status
+
+### Debugger hooks
+
+- New API test `test/api/debugger.wren` (`debugger.c`). It drives the line
+  hook through a method call, a loop, a `Fn` and a second fiber. It suspends
+  twice and prints the locals a debugger sees, the way ImWren reads them from
+  `vm->debugFiber` and `FnDebug`. It also turns the hook on from a foreign
+  method in the middle of a running call, and suspends at an uncaught error.
+  Its expected output is the interpreter's, and `wren_test_aot` prints exactly
+  the same.
+- The first attempt put a line check, and a resume point, before every new
+  line in native code. MSVC ran out of heap compiling the 65,000-line
+  functions in `test/limit/`, and the checks only approximated the
+  interpreter's rule for when the hook fires. Handing the frame to the
+  interpreter while the hook is on is simpler, exact, and needs no build
+  flag, so `--debug-hooks` is gone.
+
+### Num fast paths
+
+The front half marks calls to the `Num` operators (`+ - * / % < > <= >= ==
+!= & | ^ << >>`, unary `-` and `~`) on `WIR_CALL` as `numOp`. The C backend
+emits a guarded inline computation, using the same C expression as the core
+primitive, ahead of the normal call. Only both-operands-`Num` takes the fast
+path. Anything else, including `Num == String`, makes the normal call.
+
+### Results (Windows 10, VS 2022, x64 Release)
+
+- `util/test.py` and `util/test.py --suffix=_aot`: 867 of 867 each (the new
+  debugger test included), and Debug `--suffix=_aot_d` too.
+- `util/aot_coverage.py`: 0 rejected modules. The only fallbacks are the 18
+  intended hand-overs in the debugger test while the line hook is on.
+- GC stress: the same failures as untouched `debugger-hooks` (class
+  attributes, `deeply_nested_gc`, `many_reallocations`,
+  `sample_count_multiple`). The debugger test passes.
+- Speed, ms (interpreter vs AOT, best of 3): `fib` 324 vs 217, `string_equals`
+  252 vs 175, `delta_blue` 246 vs 216, `for` 171 vs 139, `binary_trees` 368
+  vs 341, `map_numeric` 1124 vs 1067, `method_call` 188 vs 200, `fibers` 136
+  vs 136. Calls between Wren methods still go through the interpreter loop
+  and a generic lookup, which is why `method_call` doesn't move.
+
+### Next
+
+- Milestone 3: the x64 backend for WIR (Windows x64 first, COFF output), with
+  the C backend's results as the reference.
+- Before or alongside it, as optimisation work: direct native-to-native calls
+  for block methods, and an inline cache for method lookup.

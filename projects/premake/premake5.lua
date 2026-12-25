@@ -108,8 +108,10 @@ project "wren_test"
     "../../test/api/*.h"
   }
 
+  -- src/vm is for the debugger API test, which inspects VM internals.
   includedirs {
-    "../../src/include"
+    "../../src/include",
+    "../../src/vm"
   }
 
 -- The ahead-of-time compiler (see doc/aot/DESIGN.md).

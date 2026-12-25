@@ -21,6 +21,9 @@
     <ClInclude Include="..\..\test\api\call_wren_call_root.h">
       <Filter>api</Filter>
     </ClInclude>
+    <ClInclude Include="..\..\test\api\debugger.h">
+      <Filter>api</Filter>
+    </ClInclude>
     <ClInclude Include="..\..\test\api\error.h">
       <Filter>api</Filter>
     </ClInclude>
@@ -73,6 +76,9 @@
       <Filter>api</Filter>
     </ClCompile>
     <ClCompile Include="..\..\test\api\call_wren_call_root.c">
+      <Filter>api</Filter>
+    </ClCompile>
+    <ClCompile Include="..\..\test\api\debugger.c">
       <Filter>api</Filter>
     </ClCompile>
     <ClCompile Include="..\..\test\api\error.c">
