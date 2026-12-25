@@ -3430,6 +3430,181 @@ static bool matchAttribute(Compiler* compiler) {
 //
 // Returns `true` if it compiled successfully, or `false` if the method couldn't
 // be parsed.
+// The maximum number of parameters a signal declaration can list. This
+// matches the largest emit(...) overload on the core Signal class.
+#define MAX_SIGNAL_PARAMETERS 8
+
+// Returns true if the current token is the contextual keyword "signal" and
+// starts a signal declaration. A name must follow it, so methods, getters and
+// setters called "signal" still parse as before.
+static bool isSignalDeclaration(Compiler* compiler)
+{
+  Token* token = &compiler->parser->current;
+  return token->type == TOKEN_NAME && peekNext(compiler) == TOKEN_NAME &&
+         token->length == 6 && memcmp(token->start, "signal", 6) == 0;
+}
+
+// Compiles a signal declaration in a class body:
+//
+//     signal name(param, ...)
+//     static signal name(param, ...)
+//
+// This defines a getter that creates the signal the first time it is used and
+// stores it in a hidden field, or in a hidden class-level variable for a
+// static signal. It's equivalent to:
+//
+//     name { _hidden || (_hidden = Signal.new("name", ["param", ...])) }
+//
+// Without a parameter list, the signal takes no arguments.
+static bool signalDefinition(Compiler* compiler, Variable classVariable,
+                             bool isForeign, bool isStatic)
+{
+  WrenVM* vm = compiler->parser->vm;
+  ClassInfo* classInfo = compiler->enclosingClass;
+
+  // Name the hidden storage after the declaration's source text, from
+  // "signal" up to the end of the name. That text contains whitespace, so no
+  // field or variable written in Wren code can have the same name.
+  const char* storageName = compiler->parser->current.start;
+  nextToken(compiler->parser);
+  consume(compiler, TOKEN_NAME, "Expect signal name.");
+  Token* nameToken = &compiler->parser->previous;
+  const char* name = nameToken->start;
+  int nameLength = nameToken->length;
+  int storageLength = (int)(name + nameLength - storageName);
+
+  Signature signature = signatureFromToken(compiler, SIG_GETTER);
+  classInfo->signature = &signature;
+
+  // Parse the parameter names. Only their text is used, as strings for
+  // Signal.new(), so keep pointers into the source rather than the tokens.
+  const char* params[MAX_SIGNAL_PARAMETERS];
+  int paramLengths[MAX_SIGNAL_PARAMETERS];
+  int numParams = 0;
+  if (match(compiler, TOKEN_LEFT_PAREN))
+  {
+    ignoreNewlines(compiler);
+    if (!match(compiler, TOKEN_RIGHT_PAREN))
+    {
+      do
+      {
+        ignoreNewlines(compiler);
+        consume(compiler, TOKEN_NAME, "Expect signal parameter name.");
+        if (numParams == MAX_SIGNAL_PARAMETERS)
+        {
+          error(compiler, "A signal cannot have more than %d parameters.",
+                MAX_SIGNAL_PARAMETERS);
+        }
+        else if (numParams < MAX_SIGNAL_PARAMETERS)
+        {
+          params[numParams] = compiler->parser->previous.start;
+          paramLengths[numParams] = compiler->parser->previous.length;
+        }
+        numParams++;
+      }
+      while (match(compiler, TOKEN_COMMA));
+
+      ignoreNewlines(compiler);
+      consume(compiler, TOKEN_RIGHT_PAREN,
+              "Expect ')' after signal parameters.");
+    }
+  }
+  if (numParams > MAX_SIGNAL_PARAMETERS) numParams = MAX_SIGNAL_PARAMETERS;
+
+  if (isForeign) error(compiler, "A signal cannot be foreign.");
+
+  char fullSignature[MAX_METHOD_SIGNATURE];
+  int length;
+  signatureToString(&signature, fullSignature, &length);
+
+  copyMethodAttributes(compiler, false, isStatic, fullSignature, length);
+  int methodSymbol = declareMethod(compiler, &signature, fullSignature, length);
+
+  // Set up the storage.
+  int field = 0;
+  int staticSlot = -1;
+  if (isStatic)
+  {
+    // Like a static field: a variable in the scope surrounding the class,
+    // initialized to null.
+    if (compiler->numLocals == MAX_LOCALS)
+    {
+      error(compiler, "Cannot declare more than %d variables in one scope.",
+            MAX_LOCALS);
+    }
+    else
+    {
+      staticSlot = addLocal(compiler, storageName, storageLength);
+      emitOp(compiler, CODE_NULL);
+    }
+  }
+  else if (classInfo->isForeign)
+  {
+    error(compiler, "Cannot define an instance signal in a foreign class.");
+  }
+  else
+  {
+    field = wrenSymbolTableEnsure(vm, &classInfo->fields,
+                                  storageName, storageLength);
+    if (field >= MAX_FIELDS)
+    {
+      error(compiler, "A class can only have %d fields.", MAX_FIELDS);
+    }
+  }
+
+  // Compile the getter.
+  Compiler methodCompiler;
+  initCompiler(&methodCompiler, compiler->parser, compiler, true);
+
+  // The getter closes over the static storage directly. Name resolution
+  // wouldn't find it, since only names starting with "_" are looked up past a
+  // method boundary, which also keeps it out of reach of user code.
+  int upvalue = 0;
+  if (isStatic && staticSlot != -1)
+  {
+    compiler->locals[staticSlot].isUpvalue = true;
+    upvalue = addUpvalue(&methodCompiler, true, staticSlot);
+    emitByteArg(&methodCompiler, CODE_LOAD_UPVALUE, upvalue);
+  }
+  else
+  {
+    emitByteArg(&methodCompiler, CODE_LOAD_FIELD_THIS, field);
+  }
+
+  // If it's already been created, return it.
+  int jump = emitJump(&methodCompiler, CODE_OR);
+
+  // Otherwise create it: Signal.new("name", ["param", ...]).
+  loadCoreVariable(&methodCompiler, "Signal");
+  emitConstant(&methodCompiler, wrenNewStringLength(vm, name, nameLength));
+  loadCoreVariable(&methodCompiler, "List");
+  callMethod(&methodCompiler, 0, "new()", 5);
+  for (int i = 0; i < numParams; i++)
+  {
+    emitConstant(&methodCompiler,
+                 wrenNewStringLength(vm, params[i], paramLengths[i]));
+    callMethod(&methodCompiler, 1, "addCore_(_)", 11);
+  }
+  callMethod(&methodCompiler, 2, "new(_,_)", 8);
+
+  // Store it. The store leaves the value on the stack to be returned.
+  if (isStatic)
+  {
+    emitByteArg(&methodCompiler, CODE_STORE_UPVALUE, upvalue);
+  }
+  else
+  {
+    emitByteArg(&methodCompiler, CODE_STORE_FIELD_THIS, field);
+  }
+
+  patchJump(&methodCompiler, jump);
+  emitOp(&methodCompiler, CODE_RETURN);
+  endCompiler(&methodCompiler, fullSignature, length);
+
+  defineMethod(compiler, classVariable, isStatic, methodSymbol);
+  return true;
+}
+
 static bool method(Compiler* compiler, Variable classVariable)
 {
   // Parse any attributes before the method and store them
@@ -3441,6 +3616,11 @@ static bool method(Compiler* compiler, Variable classVariable)
   bool isForeign = match(compiler, TOKEN_FOREIGN);
   bool isStatic = match(compiler, TOKEN_STATIC);
   compiler->enclosingClass->inStatic = isStatic;
+
+  if (isSignalDeclaration(compiler))
+  {
+    return signalDefinition(compiler, classVariable, isForeign, isStatic);
+  }
     
   SignatureFn signatureFn = rules[compiler->parser->current.type].method;
   nextToken(compiler->parser);
