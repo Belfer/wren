@@ -269,13 +269,33 @@ typedef struct
   // User-defined data associated with the VM.
   void* userData;
 
+  // Debugger hooks (see "Debugger" below). All optional.
+  //
+  // Called when execution reaches a new line while line hooks are on
+  // (wrenDebugSetLineHook). [module] and [line] say where; [depth] is the number of call
+  // frames on the running fiber. Return true to suspend the call: the wrenCall() or
+  // wrenDebugResume() that is running returns WREN_RESULT_SUSPENDED.
+  bool (*debugLineFn)(WrenVM* vm, const char* module, int line, int depth);
+
+  // Called when a runtime error is about to abort the running call (nothing catches it)
+  // while error hooks are on. Return true to suspend at the error instead; resuming then
+  // finishes the error as usual.
+  bool (*debugErrorFn)(WrenVM* vm, const char* message);
+
+  // Called when the compiler finishes a class, with the names of the fields the class itself
+  // declares (inherited ones come first in an instance, and belong to the superclass).
+  void (*debugClassFn)(WrenVM* vm, const char* module, const char* className,
+                       int numFields, const char** fieldNames);
+
 } WrenConfiguration;
 
 typedef enum
 {
   WREN_RESULT_SUCCESS,
   WREN_RESULT_COMPILE_ERROR,
-  WREN_RESULT_RUNTIME_ERROR
+  WREN_RESULT_RUNTIME_ERROR,
+  // The debugger paused the call (see WrenConfiguration.debugLineFn).
+  WREN_RESULT_SUSPENDED
 } WrenInterpretResult;
 
 // The type of an object stored in a slot.
@@ -345,6 +365,21 @@ WREN_API WrenHandle* wrenMakeCallHandle(WrenVM* vm, const char* signature);
 //
 // After this returns, you can access the return value from slot 0 on the stack.
 WREN_API WrenInterpretResult wrenCall(WrenVM* vm, WrenHandle* method);
+
+// Debugger ---------------------------------------------------------------------
+//
+// A call the debugger suspended stays on its fiber until it is resumed. In between, the host
+// must not call into the VM except to inspect it (or to free it).
+
+// Turns the per-line hook and the break-on-error hook on or off.
+WREN_API void wrenDebugSetLineHook(WrenVM* vm, bool enabled);
+WREN_API void wrenDebugSetErrorHook(WrenVM* vm, bool enabled);
+
+// True while a suspended call waits to be resumed.
+WREN_API bool wrenDebugIsSuspended(WrenVM* vm);
+
+// Continues a suspended call where it stopped. Returns like wrenCall().
+WREN_API WrenInterpretResult wrenDebugResume(WrenVM* vm);
 
 // Releases the reference stored in [handle]. After calling this, [handle] can
 // no longer be used.

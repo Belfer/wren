@@ -246,6 +246,11 @@ ObjFn* wrenNewFunction(WrenVM* vm, ObjModule* module, int maxSlots)
   FnDebug* debug = ALLOCATE(vm, FnDebug);
   debug->name = NULL;
   wrenIntBufferInit(&debug->sourceLines);
+  debug->locals = NULL;
+  debug->numLocals = 0;
+  debug->capacityLocals = 0;
+  debug->upvalueNames = NULL;
+  debug->numUpvalueNames = 0;
 
   ObjFn* fn = ALLOCATE(vm, ObjFn);
   initObj(vm, &fn->obj, OBJ_FN, vm->fnClass);
@@ -1254,6 +1259,16 @@ void wrenFreeObj(WrenVM* vm, Obj* obj)
       wrenValueBufferClear(vm, &fn->constants);
       wrenByteBufferClear(vm, &fn->code);
       wrenIntBufferClear(vm, &fn->debug->sourceLines);
+      for (int i = 0; i < fn->debug->numLocals; i++)
+      {
+        DEALLOCATE(vm, fn->debug->locals[i].name);
+      }
+      DEALLOCATE(vm, fn->debug->locals);
+      for (int i = 0; i < fn->debug->numUpvalueNames; i++)
+      {
+        DEALLOCATE(vm, fn->debug->upvalueNames[i]);
+      }
+      DEALLOCATE(vm, fn->debug->upvalueNames);
       DEALLOCATE(vm, fn->debug->name);
       DEALLOCATE(vm, fn->debug);
       break;

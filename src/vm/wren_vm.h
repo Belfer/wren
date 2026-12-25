@@ -67,6 +67,10 @@ struct WrenVM
   // The number of total allocated bytes that will trigger the next GC.
   size_t nextGC;
 
+  // The "<finalize>" method symbol plus one (0 until a foreign class is bound), so freeing a
+  // foreign object doesn't search the method names.
+  int finalizeSymbolPlusOne;
+
   // The first object in the linked list of all currently allocated objects.
   Obj* first;
 
@@ -111,6 +115,16 @@ struct WrenVM
   // There is a single global symbol table for all method names on all classes.
   // Method calls are dispatched directly by index in this table.
   SymbolTable methodNames;
+
+  // Debugger state.
+  bool debugLineHook;     // call config.debugLineFn on every new line
+  bool debugErrorHook;    // call config.debugErrorFn before an uncaught error aborts
+  ObjFn* debugFn;         // where the last line hook happened
+  int debugLine;
+  int debugDepth;
+  ObjFiber* debugFiber;   // the suspended fiber, or NULL
+  bool debugErrorPending; // suspended at an error: resuming finishes it
+  bool debugResuming;     // runInterpreter is continuing a suspended fiber
 };
 
 // A generic allocation function that handles all explicit memory management.
