@@ -3,7 +3,7 @@
 
 // A small, format-neutral model of an object file: sections of bytes, symbols
 // and relocations. Machine-code backends fill it in; a writer turns it into a
-// real format (COFF now, ELF later).
+// real format (COFF or ELF).
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -33,7 +33,10 @@ typedef enum
   // tables).
   AOT_RELOC_ADDR32NB,
   // 32-bit offset from the field itself to the symbol (ELF .eh_frame).
-  AOT_RELOC_PC32
+  AOT_RELOC_PC32,
+  // An AArch64 BL: the instruction's 26-bit word offset to the symbol. The
+  // instruction's offset field is left 0, and the addend is 0.
+  AOT_RELOC_CALL26
 } AotRelocKind;
 
 // A relocation's addend is whatever the field holds when the object is
@@ -103,8 +106,15 @@ void aotObjectReloc(AotObject* object, AotSectionKind section, uint32_t offset,
 // The .eh_frame section is left out.
 bool aotWriteCoff(const AotObject* object, const char* path);
 
-// Writes [object] as an x86-64 ELF64 relocatable object. The .xdata and .pdata
-// sections are left out.
-bool aotWriteElf(const AotObject* object, const char* path);
+typedef enum
+{
+  AOT_ELF_X86_64,
+  AOT_ELF_AARCH64
+} AotElfMachine;
+
+// Writes [object] as an ELF64 relocatable object for [machine]. The .xdata
+// and .pdata sections are left out.
+bool aotWriteElf(const AotObject* object, AotElfMachine machine,
+                 const char* path);
 
 #endif

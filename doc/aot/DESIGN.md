@@ -796,3 +796,129 @@ machinery. So the work went into calls first, then branches.
   common `Num`, `List` and `Map` primitives directly, with a check on the
   receiver's class, would cut that cost the same way.
 - Milestone 6: aarch64.
+
+## 16. Milestone 6: status
+
+The AArch64 backend is in: `wren_aot --backend a64` writes A64 machine code
+for Linux (AAPCS64) as an ELF object, from the same WIR as the other
+backends, with nothing changed in the front half.
+
+    wren_aot --backend a64 -o out --dir scripts   # out.o (code) + out.c (glue)
+
+### What changed
+
+- **`src/aot/wren_aot_a64.c`.** An encoder for the A64 instructions the code
+  needs, and the lowering of every WIR op, following the x64 backend op for
+  op. AArch64 has ten callee-saved registers to spare, so all eight pinned
+  values stay in registers (X19-X26: vm, fiber, frame, stack, bytecode,
+  constants, upvalues, fn) and nothing is spilled. The frame is 80 bytes:
+  X29/X30 and the four pairs, saved with `STP` and restored with `LDP`.
+  Helpers take at most six arguments, all in X0-X5. Notes on the encoding:
+  - Constants that don't fit an instruction take one to four
+    `MOVZ`/`MOVN`/`MOVK`. The object mask, QNAN and the sign bit are runs of
+    ones, so `AND`/`EOR` take them as logical immediates.
+  - Loads and stores use the scaled 12-bit form, the unscaled 9-bit form,
+    or a register offset in X17, whichever fits. Slot, constant and field
+    indexes of any size work.
+  - `FCMP` sets the flags so that one condition per operator gives the C
+    result, NaN included (`MI` for `<`, `LS` for `<=`, `GT`, `GE`, `EQ`,
+    `NE`). Inverting the condition gives exactly the negation. So a fused
+    compare-and-branch is one `FCMP` and one `B.cond`, where x64 needs
+    parity checks for `==` and `!=`.
+  - Falsy is one `EOR` with QNAN, then an unsigned compare: null and false
+    are the only values that become 1 or 2.
+  - Branches to bytecode labels are `B` (±128 MB), `B.cond` or `CBZ` (±1
+    MB). A function too big for a conditional branch is refused and left
+    to the interpreter. No function in the test suite comes close: the
+    largest is 46 KB.
+- **Unwind info.** One CIE per object (code alignment 4, return address in
+  X30), and an FDE per function. As on x64, the shared epilogue in the
+  middle of the function is bracketed by `DW_CFA_remember_state` /
+  `DW_CFA_restore_state`, and each `LDP` in it restores its pair's rule.
+- **ELF writer.** `aotWriteElf` takes the machine: `EM_AARCH64`, with
+  `R_AARCH64_CALL26` for `BL` to helpers and `R_AARCH64_PREL32` in
+  `.eh_frame`, which is `SHT_PROGBITS` here (`SHT_X86_64_UNWIND` is
+  x86-64 only).
+- **Shared layout.** The VM offsets and value encodings both machine
+  backends rely on moved from `wren_aot_x64.c` to `wren_aot_layout.h`, and
+  the glue's compile-time layout check to `wren_aot_layout.c`. Each backend
+  now only supplies its platform test. The x64 object is byte for byte the
+  same as milestone 5's; only the glue's platform `#if` changed.
+- **Builds.** premake has a new option, `--aot-arch=x64|a64` (default x64).
+  With `a64` it generates `wren_test_aot_a64` (Linux), whose pre-build step
+  runs `wren_aot --backend a64` into `build/aot_a64`, and builds the `64bit`
+  platform for ARM64 (no `-m64`). premake can't tell the host's
+  architecture, so the checked-in projects stay x64, which is what CI runs.
+- **Testing without AArch64 hardware.** `util/aot_cross_a64.sh` builds, on
+  an x86-64 Linux machine with an AArch64 cross compiler and qemu-user, three
+  static AArch64 runners: the interpreter (`_a64`), the C backend's output
+  (`_aot_a64c`) and the a64 backend's code (`_aot_a64`). It also writes a
+  wrapper in `bin/` for each, so `util/test.py` and `util/aot_coverage.py`
+  run them under qemu unchanged.
+
+### How it was tested
+
+No AArch64 machine was available, so the AArch64 code ran under qemu-user
+on the x86-64 Linux machine from section 14. The cross toolchain (clang 18
+targeting aarch64-linux-gnu, GNU ld and glibc for AArch64) and
+qemu-aarch64-static were unpacked from Ubuntu's packages into a user
+directory. The tool itself runs on the host (Windows or Linux) and writes
+the same object either way: the a64 object for the test suite is identical,
+byte for byte, whether `wren_aot` runs on Windows or on Linux.
+
+1. **Encoding.** The cross `objdump` disassembles all 4.5 MB of the test
+   suite's code with no undefined or unallocated instructions.
+2. **Unwind info.** `readelf -wF` decodes every FDE, and the rules match
+   the prologue and epilogue instruction by instruction. A runner linked
+   with `-Wl,--wrap=wrenAotReturn` calls `_Unwind_Backtrace` from inside a
+   native call. The DWARF unwinder walks 27 nested native `fib` frames and
+   `wrenAotCall` frames, the module's main function, `runInterpreter`,
+   `main` and libc, down to `_start`, and ends with `_URC_END_OF_STACK`.
+3. **The suites** under qemu, through `util/aot_cross_a64.sh`.
+
+### Results
+
+- a64 backend (`_aot_a64`), Release and Debug: 869/869.
+- C backend compiled for AArch64 (`_aot_a64c`), Release and Debug: 869/869.
+- Interpreter only (`_a64`), Release and Debug: 869/869. Under qemu,
+  `many_reallocations` and `sample_count_multiple` take longer than the
+  test runner's 5 seconds. They were run again with a 120-second limit and
+  pass. The AOT runners are fast enough not to hit the limit.
+- `util/aot_coverage.py` for both AArch64 runners: 2,536 functions
+  attached, 0 rejected, 18 intended fallbacks, 928,595 native entries. This
+  is exactly the x64 figure.
+- Windows and Linux x64, after the refactor: 869/869 on all six suites. The
+  AOT sources also compile with `WREN_NAN_TAGGING=0`, where both machine
+  backends refuse every function.
+- Speed under qemu, ms, best of 3 (interpreter / C via clang / a64), on an
+  idle machine:
+
+  | benchmark       | interpreter | C (clang) |  a64 |
+  |-----------------|------------:|----------:|-----:|
+  | `fib`           |        2422 |      1160 | 1182 |
+  | `delta_blue`    |        1407 |      1330 | 1425 |
+  | `method_call`   |        1175 |       997 | 1111 |
+  | `binary_trees`  |        2186 |      1881 | 1740 |
+  | `string_equals` |        2559 |      1751 | 1946 |
+  | `for`           |        1217 |       781 |  854 |
+
+  qemu translates each A64 instruction to x86-64 code, so these figures
+  say little about real hardware. They do show the a64 code tracking
+  clang's output from the C backend, as the x64 backend tracks MSVC and
+  gcc. `delta_blue` gains nothing under emulation, where memory operations
+  and calls cost more than they would on a real core. Real AArch64
+  numbers wait for a machine to run them on.
+
+### Not done
+
+- GC stress on AArch64. The VM bug that GC stress hits (section 14) would
+  make the comparison noisy, and nothing about how native code meets the GC
+  differs from x64.
+- A real AArch64 machine, and the `--aot-arch=a64` projects built natively
+  on one. The generated makefile was read, not built.
+- Other AArch64 platforms. macOS needs Mach-O output, and keeps X18 reserved,
+  which the code never touches anyway. Windows on Arm needs ARM64 COFF and
+  its own unwind format.
+- CI. A GitHub runner could install `qemu-user` and an AArch64 cross
+  compiler and run `util/aot_cross_a64.sh`. The workflow has not been run on
+  GitHub at all yet, so this waits until it has.

@@ -25,6 +25,7 @@
 #include "wren_aot_ir.h"
 #include "wren_aot_obj.h"
 #include "wren_aot_x64.h"
+#include "wren_aot_a64.h"
 #include "wren_vm.h"
 
 typedef struct
@@ -36,6 +37,7 @@ typedef struct
   bool dumpWir;
   bool x64;   // --backend x64*: machine code in <output>.obj/.o, glue in <output>.c
   AotX64Target x64Target;
+  bool a64;   // --backend a64: AArch64 machine code in <output>.o, glue in <output>.c
 
   char** inputs;
   int inputCount;
@@ -61,7 +63,8 @@ static void usage(void)
     "  --table <name>    Name of the module table (default: wrenAotModules).\n"
     "  --dir <path>      Compile every .wren file under <path>.\n"
     "  --backend <b>     c (default), x64-win64 (COFF in <path>.obj),\n"
-    "                    x64-sysv (ELF in <path>.o), or x64 for the host's.\n"
+    "                    x64-sysv (ELF in <path>.o), x64 for the host's\n"
+    "                    convention, or a64 (AArch64 Linux, ELF in <path>.o).\n"
     "  --dump-wir        Print the WIR of every function to stdout.\n"
     "  --verbose         Report functions that could not be compiled.\n");
 }
@@ -278,6 +281,14 @@ static bool compileModule(const Options* options, const char* path,
                           fnName);
         }
       }
+      else if (options->a64)
+      {
+        if (aotEmitA64(object, fnName, &function, &error))
+        {
+          aotBufferPrintf(out, "int %s(WrenVM* vm, ObjFiber* fiber, CallFrame* frame);\n",
+                          fnName);
+        }
+      }
       else
       {
         aotEmitC(out, fnName, &function);
@@ -287,8 +298,9 @@ static bool compileModule(const Options* options, const char* path,
         totals->functionsFailed++;
         if (options->verbose)
         {
-          fprintf(stderr, "interpreted %s fn %d (%s): x64: %s\n", path, i,
-                  fns[i]->debug->name ? fns[i]->debug->name : "?", error);
+          fprintf(stderr, "interpreted %s fn %d (%s): %s: %s\n", path, i,
+                  fns[i]->debug->name ? fns[i]->debug->name : "?",
+                  options->a64 ? "a64" : "x64", error);
         }
       }
       else
@@ -393,6 +405,10 @@ int main(int argc, const char* argv[])
         options.x64 = true;
         options.x64Target = AOT_X64_SYSV_TEST;
       }
+      else if (strcmp(backend, "a64") == 0)
+      {
+        options.a64 = true;
+      }
       else if (strcmp(backend, "c") != 0)
       {
         fprintf(stderr, "wren_aot: unknown backend '%s'\n", backend);
@@ -425,7 +441,7 @@ int main(int argc, const char* argv[])
   qsort(options.inputs, options.inputCount, sizeof(char*), comparePaths);
 
   // Machine code goes in one object file, so the glue needs no splitting.
-  if (options.x64) options.split = 0;
+  if (options.x64 || options.a64) options.split = 0;
 
   AotObject object;
   aotObjectInit(&object);
@@ -434,6 +450,7 @@ int main(int argc, const char* argv[])
   AotBuffer* chunks = (AotBuffer*)calloc(chunkCount, sizeof(AotBuffer));
   for (int c = 0; c < chunkCount; c++) aotBufferPrintf(&chunks[c], "%s", fileHeader);
   if (options.x64) aotX64WriteLayoutCheck(&chunks[0], options.x64Target, options.table);
+  if (options.a64) aotA64WriteLayoutCheck(&chunks[0], options.table);
 
   AotBuffer table;
   memset(&table, 0, sizeof(table));
@@ -502,7 +519,16 @@ int main(int argc, const char* argv[])
     aotX64FinishObject(&object, options.x64Target);
     bool coff = options.x64Target != AOT_X64_SYSV;
     snprintf(path, sizeof(path), "%s.%s", options.output, coff ? "obj" : "o");
-    if (!(coff ? aotWriteCoff(&object, path) : aotWriteElf(&object, path)))
+    if (!(coff ? aotWriteCoff(&object, path) : aotWriteElf(&object, AOT_ELF_X86_64, path)))
+    {
+      fprintf(stderr, "wren_aot: cannot write '%s'\n", path);
+      ok = false;
+    }
+  }
+  else if (options.a64)
+  {
+    snprintf(path, sizeof(path), "%s.o", options.output);
+    if (!aotWriteElf(&object, AOT_ELF_AARCH64, path))
     {
       fprintf(stderr, "wren_aot: cannot write '%s'\n", path);
       ok = false;

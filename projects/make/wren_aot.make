@@ -110,8 +110,10 @@ endif
 
 OBJECTS :=
 
+OBJECTS += $(OBJDIR)/wren_aot_a64.o
 OBJECTS += $(OBJDIR)/wren_aot_c.o
 OBJECTS += $(OBJDIR)/wren_aot_ir.o
+OBJECTS += $(OBJDIR)/wren_aot_layout.o
 OBJECTS += $(OBJDIR)/wren_aot_main.o
 OBJECTS += $(OBJDIR)/wren_aot_obj.o
 OBJECTS += $(OBJDIR)/wren_aot_x64.o
@@ -176,10 +178,16 @@ endif
 # File Rules
 # #############################################
 
+$(OBJDIR)/wren_aot_a64.o: ../../src/aot/wren_aot_a64.c
+	@echo $(notdir $<)
+	$(SILENT) $(CC) $(ALL_CFLAGS) $(FORCE_INCLUDE) -o "$@" -MF "$(@:%.o=%.d)" -c "$<"
 $(OBJDIR)/wren_aot_c.o: ../../src/aot/wren_aot_c.c
 	@echo $(notdir $<)
 	$(SILENT) $(CC) $(ALL_CFLAGS) $(FORCE_INCLUDE) -o "$@" -MF "$(@:%.o=%.d)" -c "$<"
 $(OBJDIR)/wren_aot_ir.o: ../../src/aot/wren_aot_ir.c
+	@echo $(notdir $<)
+	$(SILENT) $(CC) $(ALL_CFLAGS) $(FORCE_INCLUDE) -o "$@" -MF "$(@:%.o=%.d)" -c "$<"
+$(OBJDIR)/wren_aot_layout.o: ../../src/aot/wren_aot_layout.c
 	@echo $(notdir $<)
 	$(SILENT) $(CC) $(ALL_CFLAGS) $(FORCE_INCLUDE) -o "$@" -MF "$(@:%.o=%.d)" -c "$<"
 $(OBJDIR)/wren_aot_main.o: ../../src/aot/wren_aot_main.c

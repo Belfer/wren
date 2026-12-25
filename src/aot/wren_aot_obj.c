@@ -352,11 +352,12 @@ bool aotWriteCoff(const AotObject* object, const char* path)
 
 // ELF ---------------------------------------------------------------------------------
 //
-// See the System V gABI and the x86-64 psABI. An ELF64 little-endian
-// relocatable object with RELA relocations.
+// See the System V gABI, the x86-64 psABI and the AArch64 ELF ABI. An ELF64
+// little-endian relocatable object with RELA relocations.
 
 #define ELF_ET_REL        1
 #define ELF_EM_X86_64     62
+#define ELF_EM_AARCH64    183
 
 #define ELF_SHT_PROGBITS  1
 #define ELF_SHT_SYMTAB    2
@@ -376,6 +377,8 @@ bool aotWriteCoff(const AotObject* object, const char* path)
 
 #define ELF_R_X86_64_PC32  2
 #define ELF_R_X86_64_PLT32 4
+#define ELF_R_AARCH64_PREL32 261
+#define ELF_R_AARCH64_CALL26 283
 
 // The file's sections, in order.
 enum
@@ -407,14 +410,23 @@ static uint32_t readU32(const AotBytes* bytes, uint32_t offset)
 }
 
 static void writeRelas(AotBytes* out, const AotSection* section,
-                       const int* elfIndex)
+                       AotElfMachine machine, const int* elfIndex)
 {
   for (int r = 0; r < section->relocCount; r++)
   {
     const AotReloc* reloc = &section->relocs[r];
     int64_t addend = (int32_t)readU32(&section->bytes, reloc->offset);
     uint32_t type;
-    if (reloc->kind == AOT_RELOC_REL32)
+    if (reloc->kind == AOT_RELOC_CALL26)
+    {
+      type = ELF_R_AARCH64_CALL26;
+      addend = 0;
+    }
+    else if (machine == AOT_ELF_AARCH64)
+    {
+      type = ELF_R_AARCH64_PREL32;
+    }
+    else if (reloc->kind == AOT_RELOC_REL32)
     {
       // Relative to the end of the field: S + A - P with A = -4.
       type = ELF_R_X86_64_PLT32;
@@ -458,8 +470,10 @@ static void elfSymbol(AotBytes* out, uint32_t name, uint8_t info,
   aotBytesU64(out, size);
 }
 
-bool aotWriteElf(const AotObject* object, const char* path)
+bool aotWriteElf(const AotObject* object, AotElfMachine machine,
+                 const char* path)
 {
+  bool x86 = machine == AOT_ELF_X86_64;
   const AotSection* text = &object->sections[AOT_SECTION_TEXT];
   const AotSection* ehFrame = &object->sections[AOT_SECTION_EH_FRAME];
 
@@ -512,8 +526,8 @@ bool aotWriteElf(const AotObject* object, const char* path)
   AotBytes relaText, relaEhFrame;
   memset(&relaText, 0, sizeof(relaText));
   memset(&relaEhFrame, 0, sizeof(relaEhFrame));
-  writeRelas(&relaText, text, elfIndex);
-  writeRelas(&relaEhFrame, ehFrame, elfIndex);
+  writeRelas(&relaText, text, machine, elfIndex);
+  writeRelas(&relaEhFrame, ehFrame, machine, elfIndex);
 
   // Section names.
   static const char* const names[ELF_SECTION_COUNT] = {
@@ -554,7 +568,7 @@ bool aotWriteElf(const AotObject* object, const char* path)
   };
   aotBytesPut(&out, ident, 16);
   aotBytesU16(&out, ELF_ET_REL);
-  aotBytesU16(&out, ELF_EM_X86_64);
+  aotBytesU16(&out, x86 ? ELF_EM_X86_64 : ELF_EM_AARCH64);
   aotBytesU32(&out, 1);                 // Version.
   aotBytesU64(&out, 0);                 // Entry.
   aotBytesU64(&out, 0);                 // Program headers.
@@ -582,7 +596,8 @@ bool aotWriteElf(const AotObject* object, const char* path)
   elfSectionHeader(&out, nameOffset[ELF_TEXT], ELF_SHT_PROGBITS,
                    ELF_SHF_ALLOC | ELF_SHF_EXECINSTR, offsets[ELF_TEXT],
                    SIZE_OF(ELF_TEXT), 0, 0, 16, 0);
-  elfSectionHeader(&out, nameOffset[ELF_EH_FRAME], ELF_SHT_X86_64_UNWIND,
+  elfSectionHeader(&out, nameOffset[ELF_EH_FRAME],
+                   x86 ? ELF_SHT_X86_64_UNWIND : ELF_SHT_PROGBITS,
                    ELF_SHF_ALLOC, offsets[ELF_EH_FRAME], SIZE_OF(ELF_EH_FRAME),
                    0, 0, 8, 0);
   elfSectionHeader(&out, nameOffset[ELF_RELA_TEXT], ELF_SHT_RELA,

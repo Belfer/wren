@@ -6,6 +6,7 @@
 #include "wren_aot_x64.h"
 #include "wren_aot.h"
 #include "wren_vm.h"
+#include "wren_aot_layout.h"
 
 // The machine code works on NaN-tagged values. A wren_aot built without NaN
 // tagging still compiles, but this backend then refuses every function.
@@ -78,94 +79,23 @@ static const Abi sysv = {
 
 // VM layout ------------------------------------------------------------------------
 //
-// Offsets and values the machine code depends on. aotX64WriteLayoutCheck makes
-// the host's compiler confirm them.
-
-#define OFF_FRAME_IP          offsetof(CallFrame, ip)
-#define OFF_FRAME_CLOSURE     offsetof(CallFrame, closure)
-#define OFF_FRAME_STACKSTART  offsetof(CallFrame, stackStart)
-#define SIZE_FRAME            sizeof(CallFrame)
-#define OFF_FIBER_STACKTOP    offsetof(ObjFiber, stackTop)
-#define OFF_FIBER_FRAMES      offsetof(ObjFiber, frames)
-#define OFF_FIBER_NUMFRAMES   offsetof(ObjFiber, numFrames)
-#define OFF_FIBER_ERROR       offsetof(ObjFiber, error)
-#define OFF_CLOSURE_FN        offsetof(ObjClosure, fn)
-#define OFF_CLOSURE_UPVALUES  offsetof(ObjClosure, upvalues)
-#define OFF_FN_CODE           (offsetof(ObjFn, code) + offsetof(ByteBuffer, data))
-#define OFF_FN_CONSTANTS      (offsetof(ObjFn, constants) + offsetof(ValueBuffer, data))
-#define OFF_FN_MODULE         offsetof(ObjFn, module)
-#define OFF_MODULE_VARIABLES  (offsetof(ObjModule, variables) + offsetof(ValueBuffer, data))
-#define OFF_UPVALUE_VALUE     offsetof(ObjUpvalue, value)
-#define OFF_INSTANCE_FIELDS   offsetof(ObjInstance, fields)
-#define OFF_VM_DEBUGLINEHOOK  offsetof(WrenVM, debugLineHook)
-#define OFF_VM_LASTMODULE     offsetof(WrenVM, lastModule)
-
-#define VAL_NULL   ((uint64_t)NULL_VAL)
-#define VAL_FALSE  ((uint64_t)FALSE_VAL)
-#define VAL_TRUE   ((uint64_t)TRUE_VAL)
-#define VAL_QNAN   ((uint64_t)QNAN)
-#define VAL_SIGN   ((uint64_t)SIGN_BIT)
-#define OBJ_MASK   (~(uint64_t)(SIGN_BIT | QNAN))
+// The offsets and values the machine code depends on are in wren_aot_layout.h.
 
 void aotX64WriteLayoutCheck(AotBuffer* out, AotX64Target target,
                             const char* table)
 {
   if (target != AOT_X64_SYSV)
   {
-    aotBufferPrintf(out,
-      "#if !defined(_WIN64) || !(defined(_M_X64) || defined(__x86_64__))\n"
-      "  #error \"This machine code is for Windows x64.\"\n"
-      "#endif\n\n");
+    aotWriteLayoutCheck(out,
+      "defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__))",
+      "Windows x64", table);
   }
   else
   {
-    aotBufferPrintf(out,
-      "#if defined(_WIN32) || !defined(__x86_64__) || defined(__ILP32__)\n"
-      "  #error \"This machine code is for x86-64 System V.\"\n"
-      "#endif\n\n");
+    aotWriteLayoutCheck(out,
+      "!defined(_WIN32) && defined(__x86_64__) && !defined(__ILP32__)",
+      "x86-64 System V", table);
   }
-
-  aotBufferPrintf(out,
-    "#include <stddef.h>\n"
-    "\n"
-    "#if !WREN_NAN_TAGGING\n"
-    "  #error \"The x64 AOT code needs WREN_NAN_TAGGING.\"\n"
-    "#endif\n"
-    "\n"
-    "// Fails to compile if the VM's layout differs from the one wren_aot\n"
-    "// generated the machine code for.\n"
-    "typedef char %s_layoutCheck[(\n"
-    "    offsetof(CallFrame, ip) == %u && offsetof(CallFrame, closure) == %u &&\n"
-    "    offsetof(CallFrame, stackStart) == %u && sizeof(CallFrame) == %u &&\n"
-    "    offsetof(ObjFiber, stackTop) == %u && offsetof(ObjFiber, frames) == %u &&\n"
-    "    offsetof(ObjFiber, numFrames) == %u && offsetof(ObjFiber, error) == %u &&\n"
-    "    sizeof(((ObjFiber*)0)->numFrames) == 4 && sizeof(((WrenVM*)0)->debugLineHook) == 1 &&\n"
-    "    offsetof(ObjClosure, fn) == %u && offsetof(ObjClosure, upvalues) == %u &&\n"
-    "    offsetof(ObjFn, code) + offsetof(ByteBuffer, data) == %u &&\n"
-    "    offsetof(ObjFn, constants) + offsetof(ValueBuffer, data) == %u &&\n"
-    "    offsetof(ObjFn, module) == %u &&\n"
-    "    offsetof(ObjModule, variables) + offsetof(ValueBuffer, data) == %u &&\n"
-    "    offsetof(ObjUpvalue, value) == %u && offsetof(ObjInstance, fields) == %u &&\n"
-    "    offsetof(WrenVM, debugLineHook) == %u && offsetof(WrenVM, lastModule) == %u &&\n"
-    "    (uint64_t)NULL_VAL == 0x%016llxULL && (uint64_t)FALSE_VAL == 0x%016llxULL &&\n"
-    "    (uint64_t)TRUE_VAL == 0x%016llxULL && (uint64_t)QNAN == 0x%016llxULL &&\n"
-    "    (uint64_t)SIGN_BIT == 0x%016llxULL &&\n"
-    "    WREN_AOT_CONTINUE == %d && WREN_AOT_ERROR == %d && WREN_AOT_INTERPRET == %d\n"
-    "  ) ? 1 : -1];\n\n",
-    table,
-    (unsigned)OFF_FRAME_IP, (unsigned)OFF_FRAME_CLOSURE,
-    (unsigned)OFF_FRAME_STACKSTART, (unsigned)SIZE_FRAME,
-    (unsigned)OFF_FIBER_STACKTOP, (unsigned)OFF_FIBER_FRAMES,
-    (unsigned)OFF_FIBER_NUMFRAMES, (unsigned)OFF_FIBER_ERROR,
-    (unsigned)OFF_CLOSURE_FN, (unsigned)OFF_CLOSURE_UPVALUES,
-    (unsigned)OFF_FN_CODE, (unsigned)OFF_FN_CONSTANTS, (unsigned)OFF_FN_MODULE,
-    (unsigned)OFF_MODULE_VARIABLES, (unsigned)OFF_UPVALUE_VALUE,
-    (unsigned)OFF_INSTANCE_FIELDS, (unsigned)OFF_VM_DEBUGLINEHOOK,
-    (unsigned)OFF_VM_LASTMODULE,
-    (unsigned long long)VAL_NULL, (unsigned long long)VAL_FALSE,
-    (unsigned long long)VAL_TRUE, (unsigned long long)VAL_QNAN,
-    (unsigned long long)VAL_SIGN,
-    WREN_AOT_CONTINUE, WREN_AOT_ERROR, WREN_AOT_INTERPRET);
 }
 
 // Encoder ----------------------------------------------------------------------------
@@ -1417,8 +1347,8 @@ void aotX64FinishObject(AotObject* object, AotX64Target target)
 void aotX64WriteLayoutCheck(AotBuffer* out, AotX64Target target,
                             const char* table)
 {
-  (void)target; (void)table;
-  aotBufferPrintf(out, "#error \"wren_aot was built without WREN_NAN_TAGGING.\"\n");
+  (void)target;
+  aotWriteLayoutCheck(out, "1", "", table);
 }
 
 #endif

@@ -1,0 +1,1227 @@
+#include <stddef.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "wren_aot_a64.h"
+#include "wren_aot.h"
+#include "wren_vm.h"
+#include "wren_aot_layout.h"
+
+// The machine code works on NaN-tagged values. A wren_aot built without NaN
+// tagging still compiles, but this backend then refuses every function.
+#if WREN_NAN_TAGGING
+
+// Registers ----------------------------------------------------------------------
+//
+// AAPCS64: X0-X7 carry arguments and results, X8-X18 are scratch (X16 and
+// X17 may be clobbered by linker veneers at a call, X18 is the platform
+// register and never touched), X19-X28 are callee-saved, X29 is the frame
+// pointer and X30 the link register.
+//
+// Native code pins the values it uses everywhere in X19-X26. Every other
+// register is scratch and never holds anything across a call: X0-X7 for
+// values and arguments, X15 for QNAN in the Num fast paths, X16 for constants
+// that don't fit an instruction, and X17 for memory offsets that don't fit
+// one (only mem() and addImm() use X17).
+
+enum
+{
+  X0 = 0, X1, X2, X3, X4, X5, X6, X7,
+  X15 = 15, X16 = 16, X17 = 17,
+  X19 = 19, X20, X21, X22, X23, X24, X25, X26,
+  FP = 29, LR = 30,
+  SP = 31,    // As a base register or ADD/SUB immediate operand.
+  XZR = 31    // Elsewhere.
+};
+
+#define VM         X19
+#define FIBER      X20
+#define FRAME      X21
+#define STACK      X22    // The frame's stack start.
+#define CODE       X23    // The function's bytecode.
+#define CONSTANTS  X24
+#define UPVALUES   X25    // &closure->upvalues[0].
+#define FN         X26
+
+#define QNAN_REG   X15
+
+// D registers for the Num fast paths.
+enum { D0 = 0, D1 = 1 };
+
+// Condition codes.
+enum
+{
+  COND_EQ = 0x0, COND_NE = 0x1, COND_HS = 0x2, COND_LO = 0x3,
+  COND_MI = 0x4, COND_PL = 0x5, COND_HI = 0x8, COND_LS = 0x9,
+  COND_GE = 0xA, COND_LT = 0xB, COND_GT = 0xC, COND_LE = 0xD
+};
+
+static int invert(int cond) { return cond ^ 1; }
+
+// The frame: X29 and X30, then X19-X26, 80 bytes. Nothing else lives in it:
+// helpers take at most six arguments, so no call passes any on the stack.
+#define FRAME_SIZE 80
+
+void aotA64WriteLayoutCheck(AotBuffer* out, const char* table)
+{
+  aotWriteLayoutCheck(out,
+    "defined(__aarch64__) && !defined(__ILP32__) && !defined(_WIN32) && "
+    "!defined(__APPLE__)",
+    "AArch64 Linux", table);
+}
+
+// Encoder ----------------------------------------------------------------------------
+
+typedef enum
+{
+  FIX_B26,      // B: imm26 at bits 0-25.
+  FIX_IMM19     // B.cond, CBZ, CBNZ: imm19 at bits 5-23.
+} FixKind;
+
+typedef struct
+{
+  uint32_t position;  // Of the branch instruction.
+  int target;         // Bytecode offset.
+  FixKind kind;
+} Fixup;
+
+typedef struct
+{
+  AotObject* object;
+  AotBytes* code;
+  const WirFunction* function;
+
+  int* labels;        // Code position of each bytecode offset, or -1.
+  Fixup* fixups;
+  int fixupCount;
+  int fixupCapacity;
+
+  // Positions of the shared exits.
+  uint32_t interpretExit;   // Returns WREN_AOT_INTERPRET.
+  uint32_t epilogue;        // Returns W0.
+  uint32_t errorExit;       // Returns WREN_AOT_ERROR.
+
+  const char* error;
+} A64;
+
+static uint32_t here(A64* a) { return (uint32_t)a->code->length; }
+static void emit(A64* a, uint32_t inst) { aotBytesU32(a->code, inst); }
+
+static uint32_t instAt(A64* a, uint32_t position)
+{
+  const uint8_t* b = a->code->data + position;
+  return (uint32_t)b[0] | ((uint32_t)b[1] << 8) | ((uint32_t)b[2] << 16) |
+         ((uint32_t)b[3] << 24);
+}
+
+// Moves and arithmetic ---------------------------------------------------------------
+
+// rd = value, in as few MOVZ/MOVN/MOVK as the halfwords allow.
+static void movImm(A64* a, int rd, uint64_t value)
+{
+  int zeros = 0, ones = 0;
+  for (int i = 0; i < 4; i++)
+  {
+    uint16_t half = (uint16_t)(value >> (16 * i));
+    if (half == 0) zeros++;
+    if (half == 0xFFFF) ones++;
+  }
+
+  // Start from all zeros (MOVZ) or all ones (MOVN), whichever leaves fewer
+  // halfwords to fill in with MOVK.
+  bool inverted = ones > zeros;
+  uint16_t fill = inverted ? 0xFFFF : 0;
+  bool first = true;
+  for (int i = 0; i < 4; i++)
+  {
+    uint16_t half = (uint16_t)(value >> (16 * i));
+    if (half == fill) continue;
+    if (first)
+    {
+      uint16_t imm = inverted ? (uint16_t)~half : half;
+      emit(a, (inverted ? 0x92800000u : 0xD2800000u) | ((uint32_t)i << 21) |
+              ((uint32_t)imm << 5) | (uint32_t)rd);
+      first = false;
+    }
+    else
+    {
+      emit(a, 0xF2800000u | ((uint32_t)i << 21) | ((uint32_t)half << 5) |
+              (uint32_t)rd);
+    }
+  }
+  if (first)
+  {
+    // All halfwords were the fill value.
+    emit(a, (inverted ? 0x92800000u : 0xD2800000u) | (uint32_t)rd);
+  }
+}
+
+// MOV rd, rm (ORR rd, XZR, rm). Neither may be SP.
+static void movReg(A64* a, int rd, int rm)
+{
+  emit(a, 0xAA0003E0u | ((uint32_t)rm << 16) | (uint32_t)rd);
+}
+
+// Data processing with two registers: rd = rn op rm, for the shifted-register
+// forms: 0x8B ADD, 0xCB SUB, 0xEB SUBS, 0x8A AND, 0xAA ORR, 0xCA EOR.
+static void alu(A64* a, uint32_t op, int rd, int rn, int rm)
+{
+  emit(a, (op << 24) | ((uint32_t)rm << 16) | ((uint32_t)rn << 5) | (uint32_t)rd);
+}
+
+static void cmpReg(A64* a, int rn, int rm) { alu(a, 0xEB, XZR, rn, rm); }
+
+// CMP rn, #imm with 0 <= imm < 4096.
+static void cmpImm12(A64* a, int rn, uint32_t imm)
+{
+  emit(a, 0xF100001Fu | (imm << 10) | ((uint32_t)rn << 5));
+}
+
+// rd = rn + imm, for any 32-bit [imm]. rn may be SP only when [imm] fits an
+// ADD/SUB immediate.
+static void addImm(A64* a, int rd, int rn, int64_t imm)
+{
+  uint32_t op = imm >= 0 ? 0x91000000u : 0xD1000000u;   // ADD / SUB (immediate)
+  uint64_t magnitude = imm >= 0 ? (uint64_t)imm : (uint64_t)-imm;
+  if (magnitude < 4096)
+  {
+    if (magnitude == 0 && rd == rn) return;
+    emit(a, op | ((uint32_t)magnitude << 10) | ((uint32_t)rn << 5) | (uint32_t)rd);
+  }
+  else if ((magnitude & 0xFFF) == 0 && magnitude < (1u << 24))
+  {
+    emit(a, op | (1u << 22) | ((uint32_t)(magnitude >> 12) << 10) |
+            ((uint32_t)rn << 5) | (uint32_t)rd);
+  }
+  else
+  {
+    movImm(a, X17, (uint64_t)imm);
+    alu(a, 0x8B, rd, rn, X17);
+  }
+}
+
+// Logical immediates. Only contiguous runs of ones are needed here (the
+// object mask, QNAN, the sign bit); anything else goes through X16.
+static bool runOfOnes(uint64_t value, uint32_t* immr, uint32_t* imms)
+{
+  if (value == 0 || value == ~(uint64_t)0) return false;
+  int lsb = 0;
+  while (((value >> lsb) & 1) == 0) lsb++;
+  uint64_t shifted = value >> lsb;
+  if ((shifted & (shifted + 1)) != 0) return false;   // Not contiguous.
+  int length = 0;
+  while ((shifted >> length) & 1) length++;
+  *immr = (uint32_t)((64 - lsb) % 64);
+  *imms = (uint32_t)(length - 1);
+  return true;
+}
+
+// rd = rn op value: [op] is 0x92 AND, 0xD2 EOR (immediate); [regOp] is the
+// register form for values that aren't a run of ones.
+static void logicalImm(A64* a, uint32_t op, uint32_t regOp, int rd, int rn,
+                       uint64_t value)
+{
+  uint32_t immr, imms;
+  if (runOfOnes(value, &immr, &imms))
+  {
+    emit(a, (op << 24) | (1u << 22) | (immr << 16) | (imms << 10) |
+            ((uint32_t)rn << 5) | (uint32_t)rd);
+  }
+  else
+  {
+    movImm(a, X16, value);
+    alu(a, regOp, rd, rn, X16);
+  }
+}
+
+static void andImm(A64* a, int rd, int rn, uint64_t value) { logicalImm(a, 0x92, 0x8A, rd, rn, value); }
+static void eorImm(A64* a, int rd, int rn, uint64_t value) { logicalImm(a, 0xD2, 0xCA, rd, rn, value); }
+
+// Memory -------------------------------------------------------------------------------
+
+typedef struct
+{
+  uint32_t unsignedImm;   // [rn, #imm * size]
+  uint32_t unscaled;      // [rn, #simm9]
+  uint32_t registerForm;  // [rn, rm] (LSL #0)
+  int size;
+} MemOp;
+
+static const MemOp LDR   = { 0xF9400000u, 0xF8400000u, 0xF8606800u, 8 };
+static const MemOp STR   = { 0xF9000000u, 0xF8000000u, 0xF8206800u, 8 };
+static const MemOp LDRB  = { 0x39400000u, 0x38400000u, 0x38606800u, 1 };
+static const MemOp LDRH  = { 0x79400000u, 0x78400000u, 0x78606800u, 2 };
+static const MemOp LDRSW = { 0xB9800000u, 0xB8800000u, 0xB8A06800u, 4 };
+
+// rt <-> [rn + offset], for any 32-bit [offset]. rn must not be X17.
+static void mem(A64* a, const MemOp* op, int rt, int rn, int64_t offset)
+{
+  if (offset >= 0 && offset % op->size == 0 && offset / op->size < 4096)
+  {
+    emit(a, op->unsignedImm | ((uint32_t)(offset / op->size) << 10) |
+            ((uint32_t)rn << 5) | (uint32_t)rt);
+  }
+  else if (offset >= -256 && offset < 256)
+  {
+    emit(a, op->unscaled | (((uint32_t)offset & 0x1FF) << 12) |
+            ((uint32_t)rn << 5) | (uint32_t)rt);
+  }
+  else
+  {
+    movImm(a, X17, (uint64_t)offset);
+    emit(a, op->registerForm | ((uint32_t)X17 << 16) | ((uint32_t)rn << 5) |
+            (uint32_t)rt);
+  }
+}
+
+static void load(A64* a, int rt, int rn, int64_t offset)  { mem(a, &LDR, rt, rn, offset); }
+static void store(A64* a, int rn, int64_t offset, int rt) { mem(a, &STR, rt, rn, offset); }
+
+// rt <-> [rn + rm * 8].
+static void loadIndexed(A64* a, int rt, int rn, int rm)
+{
+  emit(a, 0xF8607800u | ((uint32_t)rm << 16) | ((uint32_t)rn << 5) | (uint32_t)rt);
+}
+
+static void storeIndexed(A64* a, int rn, int rm, int rt)
+{
+  emit(a, 0xF8207800u | ((uint32_t)rm << 16) | ((uint32_t)rn << 5) | (uint32_t)rt);
+}
+
+// rd = the big-endian u16 at [rn + offset], zero-extended.
+static void loadU16BigEndian(A64* a, int rd, int rn, int64_t offset)
+{
+  mem(a, &LDRH, rd, rn, offset);
+  emit(a, 0x5AC00400u | ((uint32_t)rd << 5) | (uint32_t)rd);   // REV16 Wd, Wd
+}
+
+// Branches -------------------------------------------------------------------------------
+
+// Sets the branch at [position] to go to [target]. Records an error if it is
+// out of range (a function over a megabyte of code).
+static void patchTo(A64* a, uint32_t position, uint32_t target)
+{
+  int64_t delta = ((int64_t)target - (int64_t)position) / 4;
+  uint32_t inst = instAt(a, position);
+  if ((inst & 0x7C000000u) == 0x14000000u)
+  {
+    // B or BL.
+    if (delta < -(1 << 25) || delta >= (1 << 25))
+    {
+      a->error = "branch out of range";
+      return;
+    }
+    inst = (inst & 0xFC000000u) | ((uint32_t)delta & 0x03FFFFFFu);
+  }
+  else
+  {
+    // B.cond, CBZ, CBNZ.
+    if (delta < -(1 << 18) || delta >= (1 << 18))
+    {
+      a->error = "function too large for conditional branches";
+      return;
+    }
+    inst = (inst & 0xFF00001Fu) | (((uint32_t)delta & 0x7FFFFu) << 5);
+  }
+  aotBytesPatchU32(a->code, position, inst);
+}
+
+static void patchHere(A64* a, uint32_t position) { patchTo(a, position, here(a)); }
+
+// Each returns its own position, for patching.
+static uint32_t b(A64* a) { uint32_t p = here(a); emit(a, 0x14000000u); return p; }
+
+static uint32_t bcond(A64* a, int cond)
+{
+  uint32_t p = here(a);
+  emit(a, 0x54000000u | (uint32_t)cond);
+  return p;
+}
+
+// CBZ / CBNZ on a 32-bit register.
+static uint32_t cbz32(A64* a, int rt)  { uint32_t p = here(a); emit(a, 0x34000000u | (uint32_t)rt); return p; }
+static uint32_t cbnz32(A64* a, int rt) { uint32_t p = here(a); emit(a, 0x35000000u | (uint32_t)rt); return p; }
+
+static void bTo(A64* a, uint32_t target) { patchTo(a, b(a), target); }
+static void bcondTo(A64* a, int cond, uint32_t target) { patchTo(a, bcond(a, cond), target); }
+
+// A branch to the native code for bytecode offset [target].
+static void addFixup(A64* a, uint32_t position, int target)
+{
+  if (a->fixupCount == a->fixupCapacity)
+  {
+    a->fixupCapacity = a->fixupCapacity == 0 ? 64 : a->fixupCapacity * 2;
+    a->fixups = (Fixup*)realloc(a->fixups, sizeof(Fixup) * a->fixupCapacity);
+  }
+  a->fixups[a->fixupCount].position = position;
+  a->fixups[a->fixupCount].target = target;
+  a->fixupCount++;
+}
+
+static void bLabel(A64* a, int target)               { addFixup(a, b(a), target); }
+static void bcondLabel(A64* a, int cond, int target) { addFixup(a, bcond(a, cond), target); }
+
+static void call(A64* a, const char* symbol)
+{
+  aotObjectReloc(a->object, AOT_SECTION_TEXT, here(a),
+                 aotObjectExternal(a->object, symbol), AOT_RELOC_CALL26);
+  emit(a, 0x94000000u);   // BL
+}
+
+// Floating point ---------------------------------------------------------------------
+
+static void fmovToD(A64* a, int d, int x)   { emit(a, 0x9E670000u | ((uint32_t)x << 5) | (uint32_t)d); }
+static void fmovFromD(A64* a, int x, int d) { emit(a, 0x9E660000u | ((uint32_t)d << 5) | (uint32_t)x); }
+
+// Dd = Dn op Dm: 0x1E602800 FADD, 0x1E603800 FSUB, 0x1E600800 FMUL,
+// 0x1E601800 FDIV.
+static void fop(A64* a, uint32_t op, int d, int n, int m)
+{
+  emit(a, op | ((uint32_t)m << 16) | ((uint32_t)n << 5) | (uint32_t)d);
+}
+
+static void fcmp(A64* a, int n, int m)
+{
+  emit(a, 0x1E602000u | ((uint32_t)m << 16) | ((uint32_t)n << 5));
+}
+
+// rd = cond ? 1 : 0 (CSINC rd, XZR, XZR, !cond).
+static void cset(A64* a, int rd, int cond)
+{
+  emit(a, 0x9A9F07E0u | ((uint32_t)invert(cond) << 12) | (uint32_t)rd);
+}
+
+// Frame helpers ------------------------------------------------------------------------
+
+static int64_t slotOffset(int slot) { return (int64_t)slot * 8; }
+
+static void loadSlot(A64* a, int rt, int slot)  { load(a, rt, STACK, slotOffset(slot)); }
+static void storeSlot(A64* a, int slot, int rt) { store(a, STACK, slotOffset(slot), rt); }
+
+// frame->ip = code + offset
+static void saveIp(A64* a, int offset)
+{
+  addImm(a, X0, CODE, offset);
+  store(a, FRAME, OFF_FRAME_IP, X0);
+}
+
+// fiber->stackTop = S + depth
+static void syncStack(A64* a, int depth)
+{
+  addImm(a, X0, STACK, slotOffset(depth));
+  store(a, FIBER, OFF_FIBER_STACKTOP, X0);
+}
+
+// frame = &fiber->frames[fiber->numFrames - 1]; S = frame->stackStart
+static void reloadFrame(A64* a)
+{
+  load(a, X0, FIBER, OFF_FIBER_FRAMES);
+  mem(a, &LDRSW, X1, FIBER, OFF_FIBER_NUMFRAMES);
+  movImm(a, X2, SIZE_FRAME);
+  // MADD X0, X1, X2, X0
+  emit(a, 0x9B000000u | ((uint32_t)X2 << 16) | ((uint32_t)X0 << 10) |
+          ((uint32_t)X1 << 5) | (uint32_t)X0);
+  addImm(a, FRAME, X0, -(int64_t)SIZE_FRAME);
+  load(a, STACK, FRAME, OFF_FRAME_STACKSTART);
+}
+
+// Value helpers --------------------------------------------------------------------------
+
+// Branches to [slow] unless the value in [rt] is a Num. QNAN_REG must hold
+// QNAN.
+static uint32_t branchUnlessNum(A64* a, int rt)
+{
+  andImm(a, X16, rt, VAL_QNAN);
+  cmpReg(a, X16, QNAN_REG);
+  return bcond(a, COND_EQ);
+}
+
+static void maskObject(A64* a, int rd) { andImm(a, rd, rd, OBJ_MASK); }
+
+static void checkError(A64* a)
+{
+  // fiber->error != NULL_VAL. NULL_VAL is QNAN | 1 (checked in aotEmitA64).
+  load(a, X0, FIBER, OFF_FIBER_ERROR);
+  eorImm(a, X0, X0, VAL_QNAN);
+  cmpImm12(a, X0, 1);
+  bcondTo(a, COND_NE, a->errorExit);
+}
+
+static void returnIfStatus(A64* a)
+{
+  patchTo(a, cbnz32(a, X0), a->epilogue);
+}
+
+static void debugCheck(A64* a)
+{
+  mem(a, &LDRB, X0, VM, OFF_VM_DEBUGLINEHOOK);
+  patchTo(a, cbnz32(a, X0), a->interpretExit);
+}
+
+// Helper call arguments ----------------------------------------------------------------
+
+typedef enum
+{
+  ARG_REG,         // A pinned register: value = register.
+  ARG_IMM,         // An immediate.
+  ARG_SLOT,        // S[value].
+  ARG_SLOT_ADDR,   // S + value.
+  ARG_SLOT_OBJ,    // AS_OBJ(S[value]).
+  ARG_CONST,       // K[value].
+  ARG_CONST_OBJ,   // AS_OBJ(K[value]).
+  ARG_CODE_ADDR,   // code + value.
+  ARG_CODE_U16,    // The big-endian u16 at code + value.
+  ARG_MODULE,      // fn->module.
+  ARG_LAST_MODULE  // vm->lastModule.
+} ArgKind;
+
+typedef struct
+{
+  ArgKind kind;
+  int64_t value;
+} Arg;
+
+static Arg arg(ArgKind kind, int64_t value)
+{
+  Arg result;
+  result.kind = kind;
+  result.value = value;
+  return result;
+}
+
+// Sources are pinned registers or memory addressed from them, never argument
+// registers, so arguments can be loaded in any order.
+static void loadArg(A64* a, int rd, Arg arg)
+{
+  switch (arg.kind)
+  {
+    case ARG_REG:         movReg(a, rd, (int)arg.value); break;
+    case ARG_IMM:         movImm(a, rd, (uint64_t)arg.value); break;
+    case ARG_SLOT:        loadSlot(a, rd, (int)arg.value); break;
+    case ARG_SLOT_ADDR:   addImm(a, rd, STACK, slotOffset((int)arg.value)); break;
+    case ARG_SLOT_OBJ:    loadSlot(a, rd, (int)arg.value); maskObject(a, rd); break;
+    case ARG_CONST:       load(a, rd, CONSTANTS, arg.value * 8); break;
+    case ARG_CONST_OBJ:   load(a, rd, CONSTANTS, arg.value * 8); maskObject(a, rd); break;
+    case ARG_CODE_ADDR:   addImm(a, rd, CODE, arg.value); break;
+    case ARG_CODE_U16:    loadU16BigEndian(a, rd, CODE, arg.value); break;
+    case ARG_MODULE:      load(a, rd, FN, OFF_FN_MODULE); break;
+    case ARG_LAST_MODULE: load(a, rd, VM, OFF_VM_LASTMODULE); break;
+  }
+}
+
+static void callHelper(A64* a, const char* symbol, const Arg* args, int count)
+{
+  if (count > 8)
+  {
+    a->error = "helper call with more than eight arguments";
+    return;
+  }
+  for (int i = 0; i < count; i++) loadArg(a, X0 + i, args[i]);
+  call(a, symbol);
+}
+
+#define VM_ARG     arg(ARG_REG, VM)
+#define FIBER_ARG  arg(ARG_REG, FIBER)
+#define FRAME_ARG  arg(ARG_REG, FRAME)
+
+// Instructions --------------------------------------------------------------------------
+
+// The condition that is true when [op] holds after FCMP Dreceiver, Dargument.
+// Every one of them is false when the operands are unordered (NaN), except
+// NE, which is true, as in C.
+static int numCondition(WirNumOp op)
+{
+  switch (op)
+  {
+    case WIR_NUM_LT: return COND_MI;
+    case WIR_NUM_GT: return COND_GT;
+    case WIR_NUM_LE: return COND_LS;
+    case WIR_NUM_GE: return COND_GE;
+    case WIR_NUM_EQ: return COND_EQ;
+    default:         return COND_NE;
+  }
+}
+
+// The fast path for a Num operator, ahead of the normal call. Returns false if
+// this backend has none for the operator (it then just makes the call).
+// Otherwise leaves a branch to patch to the end of the call in [*done].
+static bool emitNumFastPath(A64* a, const WirInst* inst, uint32_t* slow1,
+                            uint32_t* slow2, uint32_t* done)
+{
+  int receiver = inst->base;
+  *slow2 = 0;
+
+  switch (inst->numOp)
+  {
+    case WIR_NUM_ADD: case WIR_NUM_SUB: case WIR_NUM_MUL: case WIR_NUM_DIV:
+    case WIR_NUM_LT: case WIR_NUM_GT: case WIR_NUM_LE: case WIR_NUM_GE:
+    case WIR_NUM_EQ: case WIR_NUM_NE:
+      break;
+
+    case WIR_NUM_NEG:
+      movImm(a, QNAN_REG, VAL_QNAN);
+      loadSlot(a, X0, receiver);
+      *slow1 = branchUnlessNum(a, X0);
+      eorImm(a, X0, X0, VAL_SIGN);   // Flip the sign, as C's unary minus does.
+      storeSlot(a, receiver, X0);
+      *done = b(a);
+      return true;
+
+    default:
+      // Bitwise operators and % stay calls, as in the x64 backend.
+      return false;
+  }
+
+  bool check1 = !(inst->knownNum & 1), check2 = !(inst->knownNum & 2);
+  if (check1 || check2) movImm(a, QNAN_REG, VAL_QNAN);
+  loadSlot(a, X0, receiver);
+  loadSlot(a, X1, receiver + 1);
+  *slow1 = check1 ? branchUnlessNum(a, X0) : 0;
+  *slow2 = check2 ? branchUnlessNum(a, X1) : 0;
+  fmovToD(a, D0, X0);
+  fmovToD(a, D1, X1);
+
+  if (inst->fusedBranch)
+  {
+    // Branch on the comparison instead of making a Bool for the jump after
+    // the call to test. [inst] is in the function's array: the jump follows
+    // it, and the instruction after the jump has a label.
+    const WirInst* jump = inst + 1;
+    bool jumpWhenTrue = jump->op == WIR_JUMP_IF_TRUTHY;
+    int cond = numCondition(inst->numOp);
+    fcmp(a, D0, D1);
+    bcondLabel(a, jumpWhenTrue ? cond : invert(cond), jump->target);
+    bLabel(a, inst[2].offset);
+    *done = 0;
+    return true;
+  }
+
+  switch (inst->numOp)
+  {
+    case WIR_NUM_ADD: fop(a, 0x1E602800u, D0, D0, D1); break;
+    case WIR_NUM_SUB: fop(a, 0x1E603800u, D0, D0, D1); break;
+    case WIR_NUM_MUL: fop(a, 0x1E600800u, D0, D0, D1); break;
+    case WIR_NUM_DIV: fop(a, 0x1E601800u, D0, D0, D1); break;
+    default: break;
+  }
+
+  if (inst->numOp <= WIR_NUM_DIV)
+  {
+    fmovFromD(a, X0, D0);
+  }
+  else
+  {
+    // TRUE_VAL is FALSE_VAL + 1 (checked in aotEmitA64).
+    fcmp(a, D0, D1);
+    cset(a, X0, numCondition(inst->numOp));
+    movImm(a, X1, VAL_FALSE);
+    alu(a, 0x8B, X0, X0, X1);
+  }
+
+  storeSlot(a, receiver, X0);
+  *done = b(a);
+  return true;
+}
+
+static void emitCall(A64* a, const WirInst* inst)
+{
+  uint32_t slow1 = 0, slow2 = 0, done = 0;
+  bool fast = inst->op == WIR_CALL && inst->numOp != WIR_NUM_NONE &&
+              emitNumFastPath(a, inst, &slow1, &slow2, &done);
+  if (fast)
+  {
+    if (slow1) patchHere(a, slow1);
+    if (slow2) patchHere(a, slow2);
+  }
+
+  saveIp(a, inst->next);
+  syncStack(a, inst->depth);
+  Arg args[6] = {
+    VM_ARG, FIBER_ARG, arg(ARG_SLOT_ADDR, inst->base), arg(ARG_IMM, inst->argc),
+    arg(ARG_CODE_U16, inst->operand),
+    inst->op == WIR_SUPER ? arg(ARG_CONST_OBJ, inst->index) : arg(ARG_IMM, 0)
+  };
+  callHelper(a, "wrenAotCall", args, 6);
+  returnIfStatus(a);
+  reloadFrame(a);
+  debugCheck(a);
+
+  if (fast && done) patchHere(a, done);
+}
+
+static void emitInst(A64* a, const WirInst* inst)
+{
+  int d = inst->depth;
+
+  switch (inst->op)
+  {
+    case WIR_CONSTANT:
+      load(a, X0, CONSTANTS, (int64_t)inst->index * 8);
+      storeSlot(a, inst->dst, X0);
+      break;
+
+    case WIR_NULL:
+    case WIR_FALSE:
+    case WIR_TRUE:
+      movImm(a, X0, inst->op == WIR_NULL ? VAL_NULL
+                  : inst->op == WIR_FALSE ? VAL_FALSE : VAL_TRUE);
+      storeSlot(a, inst->dst, X0);
+      break;
+
+    case WIR_MOVE:
+      loadSlot(a, X0, inst->src);
+      storeSlot(a, inst->dst, X0);
+      break;
+
+    case WIR_LOAD_UPVALUE:
+      load(a, X0, UPVALUES, (int64_t)inst->index * 8);
+      load(a, X0, X0, OFF_UPVALUE_VALUE);
+      load(a, X0, X0, 0);
+      storeSlot(a, inst->dst, X0);
+      break;
+
+    case WIR_STORE_UPVALUE:
+      load(a, X1, UPVALUES, (int64_t)inst->index * 8);
+      load(a, X1, X1, OFF_UPVALUE_VALUE);
+      loadSlot(a, X0, inst->src);
+      store(a, X1, 0, X0);
+      break;
+
+    case WIR_LOAD_MODULE_VAR:
+      loadU16BigEndian(a, X1, CODE, inst->operand);
+      load(a, X2, FN, OFF_FN_MODULE);
+      load(a, X2, X2, OFF_MODULE_VARIABLES);
+      loadIndexed(a, X0, X2, X1);
+      storeSlot(a, inst->dst, X0);
+      break;
+
+    case WIR_STORE_MODULE_VAR:
+      loadU16BigEndian(a, X1, CODE, inst->operand);
+      load(a, X2, FN, OFF_FN_MODULE);
+      load(a, X2, X2, OFF_MODULE_VARIABLES);
+      loadSlot(a, X0, inst->src);
+      storeIndexed(a, X2, X1, X0);
+      break;
+
+    case WIR_LOAD_FIELD:
+      loadSlot(a, X2, inst->base);
+      maskObject(a, X2);
+      mem(a, &LDRB, X1, CODE, inst->operand);
+      addImm(a, X2, X2, OFF_INSTANCE_FIELDS);
+      loadIndexed(a, X0, X2, X1);
+      storeSlot(a, inst->dst, X0);
+      break;
+
+    case WIR_STORE_FIELD:
+      loadSlot(a, X2, inst->base);
+      maskObject(a, X2);
+      mem(a, &LDRB, X1, CODE, inst->operand);
+      addImm(a, X2, X2, OFF_INSTANCE_FIELDS);
+      loadSlot(a, X0, inst->src);
+      storeIndexed(a, X2, X1, X0);
+      break;
+
+    case WIR_JUMP:
+      bLabel(a, inst->target);
+      break;
+
+    case WIR_JUMP_IF_FALSY:
+    case WIR_JUMP_IF_TRUTHY:
+      // Falsy means null or false, which are QNAN | 1 and QNAN | 2 (checked
+      // in aotEmitA64): flip QNAN off, and they are the only values that
+      // become 1 or 2.
+      loadSlot(a, X0, inst->src);
+      eorImm(a, X0, X0, VAL_QNAN);
+      addImm(a, X0, X0, -1);
+      cmpImm12(a, X0, 1);
+      bcondLabel(a, inst->op == WIR_JUMP_IF_FALSY ? COND_LS : COND_HI, inst->target);
+      break;
+
+    case WIR_CALL:
+    case WIR_SUPER:
+      emitCall(a, inst);
+      break;
+
+    case WIR_CLOSE_UPVALUE:
+    {
+      Arg args[2] = { FIBER_ARG, arg(ARG_SLOT_ADDR, inst->src) };
+      callHelper(a, "wrenAotCloseUpvalues", args, 2);
+      break;
+    }
+
+    case WIR_RETURN:
+    {
+      Arg args[3] = { VM_ARG, FIBER_ARG, arg(ARG_SLOT, inst->src) };
+      callHelper(a, "wrenAotReturn", args, 3);
+      bTo(a, a->epilogue);
+      break;
+    }
+
+    case WIR_CONSTRUCT:
+    {
+      syncStack(a, d);
+      Arg args[2] = { VM_ARG, arg(ARG_SLOT_OBJ, 0) };
+      callHelper(a, "wrenNewInstance", args, 2);
+      storeSlot(a, 0, X0);
+      break;
+    }
+
+    case WIR_FOREIGN_CONSTRUCT:
+    {
+      saveIp(a, inst->next);
+      syncStack(a, d);
+      Arg args[3] = { VM_ARG, FIBER_ARG, arg(ARG_REG, STACK) };
+      callHelper(a, "wrenAotForeignConstruct", args, 3);
+      reloadFrame(a);
+      checkError(a);
+      break;
+    }
+
+    case WIR_CLOSURE:
+    {
+      syncStack(a, d);
+      Arg args[6] = {
+        VM_ARG, FIBER_ARG, FRAME_ARG, arg(ARG_SLOT_ADDR, inst->dst),
+        arg(ARG_CONST_OBJ, inst->index), arg(ARG_CODE_ADDR, inst->operand)
+      };
+      callHelper(a, "wrenAotMakeClosure", args, 6);
+      break;
+    }
+
+    case WIR_CLASS:
+    case WIR_FOREIGN_CLASS:
+    {
+      saveIp(a, inst->next);
+      syncStack(a, d);
+      Arg args[3] = {
+        VM_ARG,
+        arg(ARG_IMM, inst->op == WIR_CLASS ? inst->index : 0xFFFFFFFF),
+        inst->op == WIR_CLASS ? arg(ARG_IMM, 0) : arg(ARG_MODULE, 0)
+      };
+      callHelper(a, "wrenAotCreateClass", args, 3);
+      checkError(a);
+      break;
+    }
+
+    case WIR_END_CLASS:
+    {
+      saveIp(a, inst->next);
+      syncStack(a, d);
+      Arg args[1] = { VM_ARG };
+      callHelper(a, "wrenAotEndClass", args, 1);
+      checkError(a);
+      break;
+    }
+
+    case WIR_METHOD:
+    {
+      saveIp(a, inst->next);
+      syncStack(a, d);
+      Arg args[6] = {
+        VM_ARG, arg(ARG_IMM, inst->index), arg(ARG_CODE_U16, inst->operand),
+        arg(ARG_MODULE, 0), arg(ARG_SLOT_OBJ, d - 1), arg(ARG_SLOT, d - 2)
+      };
+      callHelper(a, "wrenAotBindMethod", args, 6);
+      checkError(a);
+      break;
+    }
+
+    case WIR_END_MODULE:
+      load(a, X0, FN, OFF_FN_MODULE);
+      store(a, VM, OFF_VM_LASTMODULE, X0);
+      movImm(a, X0, VAL_NULL);
+      storeSlot(a, inst->dst, X0);
+      break;
+
+    case WIR_IMPORT_MODULE:
+    {
+      saveIp(a, inst->next);
+      syncStack(a, d);
+      Arg importArgs[2] = { VM_ARG, arg(ARG_CONST, inst->index) };
+      callHelper(a, "wrenAotImportModule", importArgs, 2);
+      storeSlot(a, inst->dst, X0);
+      checkError(a);
+      Arg finishArgs[3] = { VM_ARG, FIBER_ARG, arg(ARG_SLOT_ADDR, inst->dst) };
+      callHelper(a, "wrenAotFinishImport", finishArgs, 3);
+      returnIfStatus(a);
+      break;
+    }
+
+    case WIR_IMPORT_VARIABLE:
+    {
+      saveIp(a, inst->next);
+      syncStack(a, d);
+      Arg args[3] = { VM_ARG, arg(ARG_LAST_MODULE, 0), arg(ARG_CONST, inst->index) };
+      callHelper(a, "wrenAotGetModuleVariable", args, 3);
+      storeSlot(a, inst->dst, X0);
+      checkError(a);
+      break;
+    }
+
+    case WIR_INTERPRET:
+      saveIp(a, inst->offset);
+      bTo(a, a->interpretExit);
+      break;
+
+    case WIR_NOP:
+      break;
+  }
+}
+
+// CMP W0, #value for any non-negative 32-bit [value].
+static void cmpW0(A64* a, int value)
+{
+  if (value < 4096)
+  {
+    emit(a, 0x7100001Fu | ((uint32_t)value << 10));   // CMP W0, #imm
+  }
+  else
+  {
+    movImm(a, X1, (uint32_t)value);
+    emit(a, 0x6B01001Fu);                             // CMP W0, W1
+  }
+}
+
+// Entry dispatch: W0 holds frame->ip - code. Branches to the matching resume
+// point, or to the interpreter exit if there is none.
+static void emitDispatch(A64* a, const int* offsets, int count)
+{
+  if (count <= 4)
+  {
+    for (int i = 0; i < count; i++)
+    {
+      cmpW0(a, offsets[i]);
+      bcondLabel(a, COND_EQ, offsets[i]);
+    }
+    bTo(a, a->interpretExit);
+    return;
+  }
+
+  int mid = count / 2;
+  cmpW0(a, offsets[mid]);
+  bcondLabel(a, COND_EQ, offsets[mid]);
+  uint32_t toLeft = bcond(a, COND_LT);
+  emitDispatch(a, offsets + mid + 1, count - mid - 1);
+  patchHere(a, toLeft);
+  emitDispatch(a, offsets, mid);
+}
+
+// The frame layout --------------------------------------------------------------------------
+
+// STP / LDP of 64-bit registers: [base + offset].
+static void stp(A64* a, int rt1, int rt2, int offset)
+{
+  emit(a, 0xA9000000u | (((uint32_t)(offset / 8) & 0x7F) << 15) |
+          ((uint32_t)rt2 << 10) | ((uint32_t)SP << 5) | (uint32_t)rt1);
+}
+
+static void ldp(A64* a, int rt1, int rt2, int offset)
+{
+  emit(a, 0xA9400000u | (((uint32_t)(offset / 8) & 0x7F) << 15) |
+          ((uint32_t)rt2 << 10) | ((uint32_t)SP << 5) | (uint32_t)rt1);
+}
+
+// The callee-saved pairs below X29/X30, at [sp + 16], [sp + 32]...
+static const int savedPairs[4][2] = {
+  { X19, X20 }, { X21, X22 }, { X23, X24 }, { X25, X26 }
+};
+
+typedef struct
+{
+  // Ends of the prologue instructions, from the function start: the STP of
+  // X29/X30, MOV X29, SP, then one per saved pair.
+  uint32_t prolog[6];
+
+  // Where the shared epilogue starts, and the ends of its instructions: one
+  // LDP per saved pair (last pair first), the LDP of X29/X30, RET.
+  uint32_t epilogueStart;
+  uint32_t epilogue[6];
+} Prolog;
+
+static void emitPrologue(A64* a, Prolog* prolog, uint32_t start)
+{
+  // STP X29, X30, [SP, #-FRAME_SIZE]!
+  emit(a, 0xA9800000u | (((uint32_t)(-FRAME_SIZE / 8) & 0x7F) << 15) |
+          ((uint32_t)LR << 10) | ((uint32_t)SP << 5) | (uint32_t)FP);
+  prolog->prolog[0] = here(a) - start;
+  emit(a, 0x910003FDu);   // MOV X29, SP
+  prolog->prolog[1] = here(a) - start;
+  for (int i = 0; i < 4; i++)
+  {
+    stp(a, savedPairs[i][0], savedPairs[i][1], 16 + 16 * i);
+    prolog->prolog[2 + i] = here(a) - start;
+  }
+}
+
+static void emitEpilogue(A64* a, Prolog* prolog, uint32_t start)
+{
+  prolog->epilogueStart = here(a) - start;
+  int n = 0;
+  for (int i = 3; i >= 0; i--)
+  {
+    ldp(a, savedPairs[i][0], savedPairs[i][1], 16 + 16 * i);
+    prolog->epilogue[n++] = here(a) - start;
+  }
+  // LDP X29, X30, [SP], #FRAME_SIZE
+  emit(a, 0xA8C00000u | (((uint32_t)(FRAME_SIZE / 8) & 0x7F) << 15) |
+          ((uint32_t)LR << 10) | ((uint32_t)SP << 5) | (uint32_t)FP);
+  prolog->epilogue[n++] = here(a) - start;
+  emit(a, 0xD65F03C0u);   // RET
+  prolog->epilogue[n++] = here(a) - start;
+}
+
+// DWARF call frame information (.eh_frame) ------------------------------------------
+//
+// One CIE for the whole object, written with the first function, then an FDE
+// per function. DWARF register numbers are X0-X30 = 0-30, SP = 31. The code
+// alignment factor is 4, so advances count instructions.
+
+#define DW_CFA_advance_loc      0x40
+#define DW_CFA_offset           0x80
+#define DW_CFA_restore          0xC0
+#define DW_CFA_advance_loc1     0x02
+#define DW_CFA_advance_loc2     0x03
+#define DW_CFA_advance_loc4     0x04
+#define DW_CFA_remember_state   0x0A
+#define DW_CFA_restore_state    0x0B
+#define DW_CFA_def_cfa          0x0C
+#define DW_CFA_def_cfa_offset   0x0E
+#define DW_EH_PE_pcrel_sdata4   0x1B
+
+static void uleb(AotBytes* bytes, uint32_t value)
+{
+  do
+  {
+    uint8_t byte = value & 0x7F;
+    value >>= 7;
+    if (value != 0) byte |= 0x80;
+    aotBytesByte(bytes, byte);
+  } while (value != 0);
+}
+
+// Advances the CFI location to byte offset [to].
+static void advanceTo(AotBytes* cfi, uint32_t* at, uint32_t to)
+{
+  uint32_t delta = (to - *at) / 4;
+  *at = to;
+  if (delta == 0) return;
+  if (delta < 64) aotBytesByte(cfi, (uint8_t)(DW_CFA_advance_loc | delta));
+  else if (delta < 256) { aotBytesByte(cfi, DW_CFA_advance_loc1); aotBytesByte(cfi, (uint8_t)delta); }
+  else if (delta < 65536) { aotBytesByte(cfi, DW_CFA_advance_loc2); aotBytesU16(cfi, (uint16_t)delta); }
+  else { aotBytesByte(cfi, DW_CFA_advance_loc4); aotBytesU32(cfi, delta); }
+}
+
+static void defCfaOffset(AotBytes* cfi, uint32_t offset)
+{
+  aotBytesByte(cfi, DW_CFA_def_cfa_offset);
+  uleb(cfi, offset);
+}
+
+// Register [reg] is saved at CFA - [below].
+static void savedAt(AotBytes* cfi, int reg, uint32_t below)
+{
+  aotBytesByte(cfi, (uint8_t)(DW_CFA_offset | reg));
+  uleb(cfi, below / 8);
+}
+
+// Pads a CIE or FDE that starts at [start] to a multiple of 8 bytes with
+// DW_CFA_nop, then fills in its length.
+static void finishEntry(AotBytes* eh, size_t start)
+{
+  while ((eh->length - start) % 8 != 0) aotBytesByte(eh, 0);
+  aotBytesPatchU32(eh, start, (uint32_t)(eh->length - start - 4));
+}
+
+static void emitEhFrame(A64* a, const Prolog* prolog, uint32_t start,
+                        uint32_t end)
+{
+  AotBytes* eh = &a->object->sections[AOT_SECTION_EH_FRAME].bytes;
+
+  if (eh->length == 0)
+  {
+    // CIE: CFA = SP, return address in X30.
+    aotBytesU32(eh, 0);                     // Length, patched.
+    aotBytesU32(eh, 0);                     // CIE id.
+    aotBytesByte(eh, 1);                    // Version.
+    aotBytesPut(eh, "zR", 3);               // Augmentation.
+    uleb(eh, 4);                            // Code alignment.
+    aotBytesByte(eh, 0x78);                 // Data alignment: sleb -8.
+    uleb(eh, LR);                           // Return address column.
+    uleb(eh, 1);                            // Augmentation data length.
+    aotBytesByte(eh, DW_EH_PE_pcrel_sdata4); // FDE address encoding.
+    aotBytesByte(eh, DW_CFA_def_cfa); uleb(eh, SP); uleb(eh, 0);
+    finishEntry(eh, 0);
+  }
+
+  size_t fde = eh->length;
+  aotBytesU32(eh, 0);                       // Length, patched.
+  aotBytesU32(eh, (uint32_t)(eh->length));  // Back to the CIE at offset 0.
+  aotObjectReloc(a->object, AOT_SECTION_EH_FRAME, (uint32_t)eh->length,
+                 a->object->sections[AOT_SECTION_TEXT].symbol, AOT_RELOC_PC32);
+  aotBytesU32(eh, start);                   // PC begin (addend: the offset).
+  aotBytesU32(eh, end - start);             // PC range.
+  uleb(eh, 0);                              // No augmentation data.
+
+  uint32_t at = 0;
+  advanceTo(eh, &at, prolog->prolog[0]);
+  defCfaOffset(eh, FRAME_SIZE);
+  savedAt(eh, FP, FRAME_SIZE);
+  savedAt(eh, LR, FRAME_SIZE - 8);
+  for (int i = 0; i < 4; i++)
+  {
+    advanceTo(eh, &at, prolog->prolog[2 + i]);
+    savedAt(eh, savedPairs[i][0], FRAME_SIZE - 16 - 16 * i);
+    savedAt(eh, savedPairs[i][1], FRAME_SIZE - 24 - 16 * i);
+  }
+
+  // The shared epilogue sits in the middle of the function: unwind its
+  // steps, then restore the body's rules for the code after the RET.
+  advanceTo(eh, &at, prolog->epilogueStart);
+  aotBytesByte(eh, DW_CFA_remember_state);
+  int n = 0;
+  for (int i = 3; i >= 0; i--)
+  {
+    advanceTo(eh, &at, prolog->epilogue[n++]);
+    aotBytesByte(eh, (uint8_t)(DW_CFA_restore | savedPairs[i][0]));
+    aotBytesByte(eh, (uint8_t)(DW_CFA_restore | savedPairs[i][1]));
+  }
+  advanceTo(eh, &at, prolog->epilogue[n++]);
+  defCfaOffset(eh, 0);
+  aotBytesByte(eh, (uint8_t)(DW_CFA_restore | FP));
+  aotBytesByte(eh, (uint8_t)(DW_CFA_restore | LR));
+  advanceTo(eh, &at, prolog->epilogue[n++]);
+  aotBytesByte(eh, DW_CFA_restore_state);
+
+  finishEntry(eh, fde);
+}
+
+bool aotEmitA64(AotObject* object, const char* name,
+                const WirFunction* function, const char** error)
+{
+  // Facts the generated code relies on.
+  if (VAL_TRUE != VAL_FALSE + 1 || VAL_FALSE != VAL_NULL + 1 ||
+      VAL_NULL != (VAL_QNAN | 1))
+  {
+    *error = "unexpected value encoding";
+    return false;
+  }
+
+  A64 a;
+  memset(&a, 0, sizeof(a));
+  a.object = object;
+  a.code = &object->sections[AOT_SECTION_TEXT].bytes;
+  a.function = function;
+
+  ObjFn* fn = function->fn;
+  a.labels = (int*)malloc(sizeof(int) * (fn->code.count + 1));
+  for (int i = 0; i <= fn->code.count; i++) a.labels[i] = -1;
+
+  // BRK #0 between functions.
+  while (a.code->length % 16 != 0) emit(&a, 0xD4200000u);
+  uint32_t start = here(&a);
+  int symbol = aotObjectDefine(object, name, AOT_SECTION_TEXT, start, true, true);
+
+  Prolog prolog;
+  memset(&prolog, 0, sizeof(prolog));
+  emitPrologue(&a, &prolog, start);
+
+  // Pin the arguments and the frame's values.
+  movReg(&a, VM, X0);
+  movReg(&a, FIBER, X1);
+  movReg(&a, FRAME, X2);
+  load(&a, X0, FRAME, OFF_FRAME_CLOSURE);
+  addImm(&a, UPVALUES, X0, OFF_CLOSURE_UPVALUES);
+  load(&a, FN, X0, OFF_CLOSURE_FN);
+  load(&a, CODE, FN, OFF_FN_CODE);
+  load(&a, CONSTANTS, FN, OFF_FN_CONSTANTS);
+  load(&a, STACK, FRAME, OFF_FRAME_STACKSTART);
+
+  // The shared exits come first so the body only ever branches back to them.
+  uint32_t overExits = b(&a);
+  a.interpretExit = here(&a);
+  movImm(&a, X0, WREN_AOT_INTERPRET);
+  a.epilogue = here(&a);
+  emitEpilogue(&a, &prolog, start);
+  a.errorExit = here(&a);
+  movImm(&a, X0, WREN_AOT_ERROR);
+  bTo(&a, a.epilogue);
+  patchHere(&a, overExits);
+
+  // While the debugger's line hook is on, the interpreter runs the frame.
+  debugCheck(&a);
+
+  // Enter at the resume point frame->ip names.
+  load(&a, X0, FRAME, OFF_FRAME_IP);
+  alu(&a, 0xCB, X0, X0, CODE);
+  int* resumes = (int*)malloc(sizeof(int) * (function->count + 1));
+  int resumeCount = 0;
+  for (int i = 0; i < function->count; i++)
+  {
+    if (function->insts[i].isResume) resumes[resumeCount++] = function->insts[i].offset;
+  }
+  // A fresh call starts at offset 0: test that before the search.
+  if (resumeCount > 0 && resumes[0] == 0)
+  {
+    addFixup(&a, cbz32(&a, X0), 0);
+    emitDispatch(&a, resumes + 1, resumeCount - 1);
+  }
+  else
+  {
+    emitDispatch(&a, resumes, resumeCount);
+  }
+  free(resumes);
+
+  for (int i = 0; i < function->count; i++)
+  {
+    const WirInst* inst = &function->insts[i];
+    a.labels[inst->offset] = (int)here(&a);
+    emitInst(&a, inst);
+  }
+  // Every path ends in a return or a branch, but stay safe.
+  bTo(&a, a.interpretExit);
+  uint32_t end = here(&a);
+
+  for (int i = 0; i < a.fixupCount && a.error == NULL; i++)
+  {
+    int target = a.labels[a.fixups[i].target];
+    if (target < 0)
+    {
+      a.error = "jump to an instruction with no code";
+      break;
+    }
+    patchTo(&a, a.fixups[i].position, (uint32_t)target);
+  }
+
+  if (a.error == NULL)
+  {
+    aotObjectSetSize(object, symbol, end - start);
+    emitEhFrame(&a, &prolog, start, end);
+  }
+
+  free(a.labels);
+  free(a.fixups);
+  if (a.error != NULL)
+  {
+    *error = a.error;
+    return false;
+  }
+  return true;
+}
+
+#else // !WREN_NAN_TAGGING
+
+bool aotEmitA64(AotObject* object, const char* name,
+                const WirFunction* function, const char** error)
+{
+  (void)object; (void)name; (void)function;
+  *error = "wren_aot was built without WREN_NAN_TAGGING";
+  return false;
+}
+
+void aotA64WriteLayoutCheck(AotBuffer* out, const char* table)
+{
+  aotWriteLayoutCheck(out, "1", "", table);
+}
+
+#endif
