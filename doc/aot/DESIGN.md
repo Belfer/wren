@@ -1264,3 +1264,173 @@ What it shows:
   be numbers kept unboxed in registers across calls. That is a large
   change to WIR and to every backend, and the rest of these benchmarks
   would not benefit.
+
+## 20. Milestone 9 plan: type specialization
+
+### Why
+
+Milestones 1 to 8 built a baseline compiler: each bytecode becomes the machine
+code that does the same work, minus decoding and dispatch. Every value is
+still a tagged `Value` in a fiber stack slot, every operator checks its
+operands, and every call looks up and pushes a frame. That caps the gain at
+about 2 to 3× (section 19), and sections 15 and 17 explain why registers
+alone don't help: calls are a few instructions apart, and at each call every
+value must be back in its slot.
+
+A ceiling test on 26 December 2026 measured what knowing types would give.
+The C backend's output for four benchmarks was specialized by hand into the
+code a type-aware compiler would emit, behind the same kind of guards
+(receiver class, method identity, value types). Same VM and runner; best of
+5 on the idle Linux machine; speed-up over the interpreter:
+
+| benchmark      | x64 M8 | specialized, gcc -O1 -fno-inline | specialized, gcc -O2 |
+|----------------|-------:|---------------------------------:|---------------------:|
+| `fib`          |  3.2×  |  20×  |  49×  |
+| `for`          |  2.4×  |  6.8× |  9.5× |
+| `method_call`  |  1.9×  |  8.9× |  37×  |
+| `binary_trees` |  1.7×  |  2.8× |  3.0× |
+| geometric mean |  2.2×  |  7.7× |  ~15× |
+
+The -O1/no-inline column stands for "types, no optimizer", the -O2 one for an
+optimizing backend. These are ceilings: written with full knowledge, on
+benchmarks that suit specialization, with only the happy path exercised.
+`binary_trees` shows the limit: allocation and collection don't get faster.
+The point is that types, not registers on their own, break the call-bound
+pattern: once a call is gone (inlined, or a direct call to a variant that
+takes unboxed arguments), the values around it can stay in registers.
+
+### Goal
+
+- The compute-heavy six of section 19 (`fib`, `delta_blue`, `method_call`,
+  `binary_trees`, `for`, `string_equals`) at a geometric mean of **4× or
+  better** on the C backend, against 2.1× now, and x64 within 25% of C.
+- No benchmark slower than M8 by more than noise.
+- Everything that holds today still holds: the full suite on the
+  interpreter, C, x64 and a64 runners, GC stress, debugger hooks, coverage
+  with no fallbacks, and the fallback to bytecode on unsupported platforms.
+
+### Ground rules
+
+1. **Slots stay the truth at every handover point.** A resume point, a call
+   that can't be proved not to switch fibers or frames, an allocation (the
+   GC scans the stack), and anything that returns `INTERPRET` write every
+   live value back to its slot, boxed. Unboxed values and registers are a
+   cache between those points. This is what keeps the GC, the debugger
+   (section 7) and the interpreter handover correct with no new runtime
+   machinery.
+2. **Entering at a resume point re-proves types.** When native code is
+   entered through the IP switch, the interpreter may have run the frame. The
+   entry for a resume point therefore re-checks the type facts the code
+   after it relies on, and jumps to the generic path if any fails. A call
+   that returns normally into native code keeps its facts, because a callee
+   can only write slots at or above its base, and the debugger only reads
+   (checked: neither the API nor ImWren writes frames).
+3. **Every speculation has a guard and a generic path.** Facts that come from
+   code (a constant, the result of a Num operator, a passed guard) are
+   proofs. Facts about parameters, fields, module variables and call targets
+   are guesses and need a guard. When a guard fails, the code continues in
+   the existing generic code at the same point, with slots written back.
+   It never fails, it just gets slower. Wren can't change a class after it
+   is defined, so a guard on "method `m` of class `C` is compiled function
+   `f`" stays true once true.
+4. **Captured locals are memory.** A local that a closure in the function
+   captures can be written through its upvalue by any call, so it is never
+   cached, and it gets no facts across a call. The `CLOSURE` upvalue
+   descriptors say which slots those are.
+5. **Operands still come from the bytecode at run time** (symbols, module
+   variable and field indices), as now, so attach and the shape hash don't
+   change.
+
+### Work, in order
+
+Each stage lands as its own commit with tests and numbers, C backend first
+(gcc's optimizer comes free and the output is easy to read), then x64 and
+a64.
+
+**9a. Type analysis in WIR.** A new pass (`wren_aot_types.c`): a forward
+dataflow over the WIR control flow, one lattice value per slot: unknown,
+Num, Bool, Null, or object of a known class (guessed). Sources: constants,
+Num operator results, comparisons (Bool), `null/true/false`, passed guards,
+and loop counters. Joins at labels; facts are killed at handover points per
+rule 2 and on stores into captured slots per rule 4. Output: a fact table per
+instruction, and per slot whether it can live unboxed between handover
+points. Test: a `--dump-types` flag, checked against hand-written
+expectations for a set of small functions. No code changes yet.
+
+**9b. Unboxed Num values in the C backend.** Slots proved Num between
+handover points become `double` locals. The existing Num fast paths drop
+their operand checks where the facts prove them, results stay unboxed, and
+boxing happens only at handover points. Fused compare-and-branch works on
+doubles. Expected gain: modest on its own (mainly `for` and numeric loops),
+but it is the base for the rest.
+
+**9c. Counted loops.** Recognise the `for (x in seq)` shape (`iterate`,
+`JUMP_IF`, `iteratorValue`) when `seq` is a `Range` (guarded at loop entry)
+and turn it into a counted loop on a double, writing the iterator slot back
+at handover points. Lists too: an index loop with a bounds check per
+iteration, since the body may change the list. Target: `for` from 2.4× to
+6× or better.
+
+**9d. Function variants with unboxed arguments, and direct calls.** For a
+function whose parameters are used as Nums, emit a second entry that takes
+and returns unboxed doubles where the analysis allows. A call site whose
+target is guarded (call cache class plus method identity, as in milestone 8)
+and has such a variant calls it directly: no frame push, no boxing, no
+lookup. Return types are inferred over the module's call graph, to a fixed
+point. Recursion depth is checked against a limit; past it, the generic
+call path takes over, which grows the fiber stack as the interpreter does.
+This variant runs with no Wren frame of its own, so it is only used for
+functions that can't reach a handover point: no allocation, no calls except
+to other such variants and to pure primitives. Target: `fib` 15× or better
+on C.
+
+**9e. Guarded inlining.** At a call site where the module defines the method
+in one class (or two, with two guards), and its body is small, has no loops
+and doesn't recurse, inline the body behind the class and method guard,
+with field access on the known receiver. Super calls inline the same way.
+Getters and setters already skip the frame (milestone 7); this extends that
+to small methods like `activate` in `method_call`. Targets: `method_call`
+and `delta_blue`.
+
+**9f. x64 and a64.** Port 9b to 9e to the machine backends: doubles in XMM
+and D registers, with a small allocator (linear scan over the live ranges
+between handover points; spill slots in the native frame), boxing at handover
+points, the variant calling convention, and inlined bodies. The C output
+stays the reference for every test.
+
+**Later, not in this milestone.** Profile-guided guesses (record classes per
+call site and argument types per function at run time, feed them back to
+`wren_aot`), escape analysis to avoid allocations, and an LLVM IR backend to
+get an optimizer once the IR is typed (the -O1 vs -O2 gap in the ceiling
+test is that optimizer).
+
+### Testing
+
+- Everything from milestones 1 to 8, on every backend, at every stage.
+- New tests aimed at the guards, each checked against the interpreter:
+  a value changing type mid-loop; a subclass receiver at an inlined site; a
+  second class appearing at a monomorphic site; a captured local written by
+  a closure inside a specialized loop; `Fiber.yield` and fiber switches
+  inside specialized loops; an error thrown from inside an inlined body (the
+  stack trace must show the same lines); the debugger line hook turned on
+  inside a specialized loop; deep recursion through a variant past the
+  depth limit; GC stress during a counted loop that allocates.
+- `--dump-types` expectations for the analysis.
+- Coverage counts gain specialized entries, guard failures and variant
+  calls, so a test can check that the fast path actually ran.
+- Speed: the section 19 table, plus the ceiling-test variants as targets,
+  on the idle Linux machine.
+
+### Risks
+
+- **Size.** This is the largest change since milestone 1: a new analysis,
+  typed WIR, and changes to all three backends. Stages 9a to 9c are useful on
+  their own; if 9d or 9e turn out not to pay, they can stop there.
+- **Code size.** Variants and inlining add code. Gauntlet's 45 modules
+  already double the binary (13.5 to 29.8 MB). Inlining needs a size budget.
+- **Correctness of the handover rules.** Rules 1 and 2 are what keep the
+  debugger, GC and interpreter correct, and their failures are silent. The
+  guard tests above and GC stress runs at every stage are the defence.
+- **Gains on real code.** The ceiling test used ideal benchmarks. Glue code
+  that mostly calls the host (Gauntlet) won't move. The gains are for code
+  that computes in Wren.
