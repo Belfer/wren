@@ -1209,7 +1209,58 @@ pay for the extra branch.
   `string_equals`, where they are level. For example,
   `fib` 60 against 68 ms and `delta_blue` 59 against 63 ms. On Linux it
   beats gcc on `delta_blue` (66 against 68 ms), is level on `fib` (81
-  against 80 ms), and trails on `method_call` (64 against 62 ms) and
-  `binary_trees` (177 against 155 ms). gcc keeps values in registers
-  across the allocation-heavy loops of `binary_trees`, and the x64 backend
-  does not.
+  against 80 ms), and trails slightly on `method_call` (64 against
+  62 ms). `binary_trees` moves a lot from run to run, because the
+  collector dominates it. The x64 backend took 152–177 ms across runs,
+  against 155 ms for gcc. Section 19 has an idle-machine run of every
+  benchmark.
+
+## 19. Speed so far
+
+One run on the Linux machine (i7-6700HQ, gcc 13.3), idle. It covers every
+benchmark in `test/benchmark` and every milestone with an x64 backend on
+Linux. Old and new runners alternated, and each figure is the best of 5
+runs of the benchmark's own `elapsed` time. The figures are speed-ups over
+the interpreter (the M8 tree's `wren_test`, unchanged by the AOT work).
+
+| benchmark            | interpreter | C (gcc), M8 | x64 M4 | x64 M5 | x64 M6 | x64 M7 | x64 M8 |
+|----------------------|------------:|------------:|-------:|-------:|-------:|-------:|-------:|
+| `fib`                |      253 ms |       3.14× |  1.42× |  2.19× |  2.22× |  2.44× |  3.29× |
+| `delta_blue`         |      160 ms |       2.36× |  1.00× |  1.39× |  1.25× |  1.89× |  2.24× |
+| `method_call`        |      122 ms |       1.95× |  0.82× |  1.25× |  1.21× |  1.61× |  1.94× |
+| `binary_trees`       |      252 ms |       1.62× |  1.10× |  1.35× |  1.45× |  1.43× |  1.65× |
+| `for`                |       92 ms |       2.36× |  1.29× |  1.34× |  1.39× |  2.18× |  2.43× |
+| `string_equals`      |      227 ms |       1.60× |  1.52× |  1.50× |  1.51× |  1.56× |  1.63× |
+| `api_foreign_method` |      363 ms |       1.84× |  1.87× |  1.81× |  1.80× |  1.99× |  1.80× |
+| `map_numeric`        |     1211 ms |       1.17× |  1.09× |  1.08× |  1.08× |  1.16× |  1.19× |
+| `map_string`         |      110 ms |       1.17× |  1.06× |  1.08× |  1.08× |  1.10× |  1.17× |
+| `fibers`             |       51 ms |       1.13× |  1.05× |  1.06× |  1.07× |  1.08× |  1.13× |
+| `binary_trees_gc`    |     1098 ms |       1.06× |  1.00× |  1.06× |  0.99× |  1.01× |  1.07× |
+| `api_call`           |       60 ms |       0.99× |  0.98× |  0.97× |  0.98× |  0.93× |  1.02× |
+| geometric mean, all 12 |           |       1.59× |  1.16× |  1.30× |  1.29× |  1.46× |  1.60× |
+| geometric mean, first 6 |          |       2.11× |  1.17× |  1.48× |  1.47× |  1.82× |  2.13× |
+
+What it shows:
+
+- Code that spends its time in Wren runs 2–3.3× as fast: method calls,
+  field access, arithmetic and loops. Each speed milestone added to that:
+  - milestone 5: direct calls and fused branches;
+  - milestone 7: accessors, quick primitive paths and inline return;
+  - milestone 8: call site caches.
+
+  Milestone 6 (AArch64) was not about speed and changed nothing here.
+- Code that spends its time in the C runtime gains little or nothing:
+  - the collector (`binary_trees_gc`);
+  - hashing (`map_numeric`, `map_string`);
+  - fiber switches (`fibers`);
+  - the embedding API (`api_call`).
+
+  Native code removes the cost of interpreting bytecode, and those
+  benchmarks barely pay it.
+- The x64 backend now matches gcc's -O2 output from the C backend
+  (geometric mean 1.60× against 1.59×), and it compiles the test suite in
+  about a second rather than minutes. In milestone 4 it was at 1.16×.
+- Further gains on numeric code would need values the compiler knows to
+  be numbers kept unboxed in registers across calls. That is a large
+  change to WIR and to every backend, and the rest of these benchmarks
+  would not benefit.
