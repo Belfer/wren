@@ -26,7 +26,7 @@ enum { XMM0 = 0, XMM1 = 1 };
 enum
 {
   CC_B = 0x2, CC_AE = 0x3, CC_E = 0x4, CC_NE = 0x5, CC_BE = 0x6, CC_A = 0x7,
-  CC_P = 0xA, CC_NP = 0xB, CC_L = 0xC
+  CC_P = 0xA, CC_NP = 0xB, CC_L = 0xC, CC_GE = 0xD, CC_G = 0xF
 };
 
 // What differs between x64 calling conventions. Native code keeps the values
@@ -466,6 +466,7 @@ typedef enum
   ARG_CODE_ADDR,   // code + value.
   ARG_CODE_U16,    // The big-endian u16 at code + value.
   ARG_MODULE,      // fn->module.
+  ARG_CALL_CACHE,  // &fn->aotCache[value].
   ARG_LAST_MODULE  // vm->lastModule.
 } ArgKind;
 
@@ -503,6 +504,10 @@ static void loadArg(X64* x, int reg, Arg a)
     case ARG_CODE_ADDR:   lea(x, reg, abi->code, (int32_t)a.value); break;
     case ARG_CODE_U16:    loadU16BigEndian(x, reg, abi->code, (int32_t)a.value); break;
     case ARG_MODULE:      load(x, reg, pinned(x, abi->fn, reg), OFF_FN_MODULE); break;
+    case ARG_CALL_CACHE:
+      load(x, reg, pinned(x, abi->fn, reg), OFF_FN_AOTCACHE);
+      lea(x, reg, reg, (int32_t)(a.value * SIZE_CALL_CACHE));
+      break;
     case ARG_LAST_MODULE: load(x, reg, abi->vm, OFF_VM_LASTMODULE); break;
   }
 }
@@ -665,6 +670,148 @@ static bool emitNumFastPath(X64* x, const WirInst* inst, uint32_t* slow1,
   return true;
 }
 
+// A call site cache hit, inline: when the receiver is an object of the class
+// in the site's cache, calls a cached primitive directly, does a cached
+// accessor in place, or pushes the frame of a cached block method and calls
+// its entry directly, like wrenAotCallCached in wren_aot.h. Leaves the status in EAX (CONTINUE for a
+// plain return) and returns a jump to patch to the status check; any miss
+// falls through to the code emitted next. Needs ip saved and stack synced.
+static uint32_t emitCachedCall(X64* x, const WirInst* inst)
+{
+  const Abi* abi = x->abi;
+  int vm = abi->vm, fiber = abi->fiber;
+  uint32_t miss[8];
+  int misses = 0;
+
+  // Not while the line hook is on: the callee must see it on entry anyway,
+  // and accessors would hide their line.
+  opMem(x, 0, 0, 0x80, -1, 7, vm, -1, OFF_VM_DEBUGLINEHOOK);  // cmp byte, 0
+  emit8(x, 0);
+  miss[misses++] = jcc(x, CC_NE);
+
+  // RAX = the receiver's Obj, if it is one.
+  loadSlot(x, RAX, inst->base);
+  movImm(x, RCX, VAL_QNAN | VAL_SIGN);
+  movReg(x, RDX, RAX);
+  alu(x, 0x21, RDX, RCX);                                     // and
+  alu(x, 0x39, RDX, RCX);                                     // cmp
+  miss[misses++] = jcc(x, CC_NE);
+  maskObject(x, RAX);
+
+  // RCX = &fn->aotCache[site]; compare its class with the receiver's.
+  load(x, RCX, pinned(x, abi->fn, RCX), OFF_FN_AOTCACHE);
+  lea(x, RCX, RCX, (int32_t)(inst->site * SIZE_CALL_CACHE));
+  load(x, R8, RAX, OFF_OBJ_CLASS);
+  load(x, RDX, RCX, 0);
+  alu(x, 0x39, R8, RDX);
+  miss[misses++] = jcc(x, CC_NE);
+
+  // No closure: a primitive. primitive(vm, args) returns false after an
+  // error or a change of fiber or frames.
+  load(x, R9, RCX, OFF_CACHE_CLOSURE);
+  alu(x, 0x85, R9, R9);                                        // test
+  uint32_t closure = jcc(x, CC_NE);
+  load(x, RAX, RCX, OFF_CACHE_PRIMITIVE);
+  opMem(x, 0, 1, 0xFF, -1, 0, vm, -1, OFF_VM_CACHEDCALLS);     // inc qword
+  lea(x, abi->argRegs[1], abi->stack, slotDisp(inst->base));
+  movReg(x, abi->argRegs[0], vm);
+  opReg(x, 0, 0, 0xFF, -1, 2, RAX);                            // call rax
+  opReg(x, 0, 0, 0x0F, 0xB6, RAX, RAX);                        // movzx eax, al
+  test32(x, RAX, RAX);
+  uint32_t primitiveFailed = jcc(x, CC_E);
+  syncStack(x, inst->base + 1);
+  opReg(x, 0, 0, 0x31, -1, RAX, RAX);                          // xor eax, eax
+  uint32_t primitiveDone = jmp(x);
+  patchHere(x, primitiveFailed);
+  movImm(x, RAX, WREN_AOT_FRAME);
+  uint32_t primitiveFrame = jmp(x);
+  patchHere(x, closure);
+
+  // R9 = the closure, R10 = its fn.
+  load(x, R10, R9, OFF_CLOSURE_FN);
+  movzx8(x, RDX, R10, OFF_FN_AOTACCESSOR);
+  test32(x, RDX, RDX);
+  uint32_t block = jcc(x, CC_E);
+
+  // An accessor: the field index is the byte after its first instruction's
+  // opcode (getter) or second's (setter), RAX still holds the instance.
+  load(x, R8, R10, OFF_FN_CODE);
+  cmp32Imm(x, RDX, WREN_AOT_ACCESSOR_GETTER);
+  uint32_t setter = jcc(x, CC_NE);
+  movzx8(x, RDX, R8, 1);
+  loadIndexed(x, RCX, RAX, RDX, OFF_INSTANCE_FIELDS);
+  storeSlot(x, inst->base, RCX);
+  uint32_t accessed = jmp(x);
+  patchHere(x, setter);
+  movzx8(x, RDX, R8, 2);
+  loadSlot(x, RCX, inst->base + 1);
+  storeIndexed(x, RAX, RDX, OFF_INSTANCE_FIELDS, RCX);
+  storeSlot(x, inst->base, RCX);
+  patchHere(x, accessed);
+  syncStack(x, inst->base + 1);
+  opMem(x, 0, 1, 0xFF, -1, 0, vm, -1, OFF_VM_CACHEDCALLS);     // inc qword
+  opReg(x, 0, 0, 0x31, -1, RAX, RAX);                          // xor eax, eax
+  uint32_t accessorDone = jmp(x);
+  patchHere(x, block);
+
+  // Room for a frame: numFrames < frameCapacity.
+  opMem(x, 0, 0, 0x8B, -1, RAX, fiber, -1, OFF_FIBER_NUMFRAMES);
+  opMem(x, 0, 0, 0x3B, -1, RAX, fiber, -1, OFF_FIBER_FRAMECAPACITY);
+  miss[misses++] = jcc(x, CC_GE);
+
+  // Room on the stack: (stackTop - stack) + maxSlots <= stackCapacity.
+  load(x, RDX, fiber, OFF_FIBER_STACKTOP);
+  opMem(x, 0, 1, 0x2B, -1, RDX, fiber, -1, OFF_FIBER_STACK);  // sub
+  opReg(x, 0, 1, 0xC1, -1, 7, RDX);                            // sar 3
+  emit8(x, 3);
+  opMem(x, 0, 1, 0x63, -1, R8, R10, -1, OFF_FN_MAXSLOTS);      // movsxd
+  alu(x, 0x01, RDX, R8);
+  opMem(x, 0, 1, 0x63, -1, R8, fiber, -1, OFF_FIBER_STACKCAPACITY);
+  alu(x, 0x39, RDX, R8);
+  miss[misses++] = jcc(x, CC_G);
+
+  // Under the direct call depth limit.
+  opMem(x, 0, 0, 0x81, -1, 7, vm, -1, OFF_VM_AOTDIRECTDEPTH);  // cmp dword
+  emit32(x, (uint32_t)WREN_AOT_MAX_DIRECT_DEPTH);
+  miss[misses++] = jcc(x, CC_GE);
+
+  // R11 = &fiber->frames[numFrames++] (EAX still holds numFrames).
+  load(x, R11, fiber, OFF_FIBER_FRAMES);
+  opReg(x, 0, 1, 0x69, -1, RAX, RAX);                          // imul
+  emit32(x, (uint32_t)SIZE_FRAME);
+  alu(x, 0x01, R11, RAX);
+  opMem(x, 0, 0, 0xFF, -1, 0, fiber, -1, OFF_FIBER_NUMFRAMES); // inc dword
+  lea(x, RAX, abi->stack, slotDisp(inst->base));
+  store(x, R11, OFF_FRAME_STACKSTART, RAX);
+  store(x, R11, OFF_FRAME_CLOSURE, R9);
+  load(x, RAX, R10, OFF_FN_CODE);
+  store(x, R11, OFF_FRAME_IP, RAX);
+
+  opMem(x, 0, 1, 0xFF, -1, 0, vm, -1, OFF_VM_CACHEDCALLS);     // inc qword
+  opMem(x, 0, 0, 0xFF, -1, 0, vm, -1, OFF_VM_AOTDIRECTDEPTH);  // inc dword
+
+  // entry(vm, fiber, frame). R11 is no argument register in either ABI.
+  load(x, RAX, R10, OFF_FN_AOT);
+  load(x, RAX, RAX, OFF_AOTFN_ENTRY);
+  movReg(x, abi->argRegs[2], R11);
+  movReg(x, abi->argRegs[0], vm);
+  movReg(x, abi->argRegs[1], fiber);
+  opReg(x, 0, 0, 0xFF, -1, 2, RAX);                            // call rax
+
+  opMem(x, 0, 0, 0xFF, -1, 1, vm, -1, OFF_VM_AOTDIRECTDEPTH);  // dec dword
+  cmp32Imm(x, RAX, WREN_AOT_RETURN);
+  uint32_t keep = jcc(x, CC_NE);
+  opReg(x, 0, 0, 0x31, -1, RAX, RAX);                          // xor eax, eax
+  patchHere(x, keep);
+  patchHere(x, accessorDone);
+  patchHere(x, primitiveDone);
+  patchHere(x, primitiveFrame);
+  uint32_t done = jmp(x);
+
+  for (int i = 0; i < misses; i++) patchHere(x, miss[i]);
+  return done;
+}
+
 static void emitCall(X64* x, const WirInst* inst)
 {
   uint32_t slow1 = 0, slow2 = 0, done = 0;
@@ -696,9 +843,26 @@ static void emitCall(X64* x, const WirInst* inst)
   Arg args[6] = {
     VM_ARG, FIBER_ARG, arg(ARG_SLOT_ADDR, inst->base), arg(ARG_IMM, inst->argc),
     arg(ARG_CODE_U16, inst->operand),
-    inst->op == WIR_SUPER ? arg(ARG_CONST_OBJ, inst->index) : arg(ARG_IMM, 0)
+    inst->op == WIR_SUPER ? arg(ARG_CONST_OBJ, inst->index)
+    : inst->useCache      ? arg(ARG_CALL_CACHE, inst->site)
+                          : arg(ARG_IMM, 0)
   };
-  callHelper(x, "wrenAotCall", args, 6);
+  // Under the System V test target, entries are Win64 thunks, so it always
+  // takes the helper.
+  // A miss goes straight to wrenAotCallFill, which looks the method up once.
+  uint32_t cachedDone = 0;
+  const char* helper = "wrenAotCall";
+  if (inst->useCache && x->target != AOT_X64_SYSV_TEST)
+  {
+    cachedDone = emitCachedCall(x, inst);
+    helper = "wrenAotCallFill";
+  }
+  else if (inst->useCache)
+  {
+    helper = "wrenAotCallSite";
+  }
+  callHelper(x, helper, args, 6);
+  if (cachedDone) patchHere(x, cachedDone);
   returnIfStatus(x);
   reloadFrame(x);
   debugCheck(x);

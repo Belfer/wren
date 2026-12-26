@@ -399,6 +399,7 @@ typedef struct
   unsigned long long directCalls;          // native-to-native calls that skipped the loop
   unsigned long long accessorCalls;        // getter/setter calls done without a frame
   unsigned long long quickCalls;           // core primitives done by a quick helper
+  unsigned long long cachedCalls;          // calls run through a call site cache hit
 } WrenAotStats;
 
 WREN_API void wrenAotRegister(WrenVM* vm, const WrenAotModule* module);

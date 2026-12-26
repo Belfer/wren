@@ -35,7 +35,22 @@ void aotWriteLayoutCheck(AotBuffer* out, const char* platform,
     "    offsetof(ObjClosure, fn) == %u && offsetof(ObjClosure, upvalues) == %u &&\n"
     "    offsetof(ObjFn, code) + offsetof(ByteBuffer, data) == %u &&\n"
     "    offsetof(ObjFn, constants) + offsetof(ValueBuffer, data) == %u &&\n"
-    "    offsetof(ObjFn, module) == %u &&\n"
+    "    offsetof(ObjFn, module) == %u && offsetof(ObjFn, aotCache) == %u &&\n"
+    "    sizeof(WrenAotCallCache) == %u &&\n"
+    "    offsetof(WrenAotCallCache, closure) == %u &&\n"
+    "    offsetof(WrenAotCallCache, primitive) == %u &&\n"
+    "    offsetof(ObjFn, aot) == %u && offsetof(ObjFn, aotAccessor) == %u &&\n"
+    "    offsetof(ObjFn, maxSlots) == %u && offsetof(WrenAotFunction, entry) == %u &&\n"
+    "    offsetof(Obj, classObj) == %u && offsetof(ObjFiber, stack) == %u &&\n"
+    "    offsetof(ObjFiber, stackCapacity) == %u &&\n"
+    "    offsetof(ObjFiber, frameCapacity) == %u &&\n"
+    "    offsetof(WrenVM, aotDirectDepth) == %u &&\n"
+    "    offsetof(WrenVM, aotStats) + offsetof(WrenAotStats, cachedCalls) == %u &&\n"
+    "    sizeof(((ObjFn*)0)->aotAccessor) == 1 && sizeof(((ObjFn*)0)->maxSlots) == 4 &&\n"
+    "    sizeof(((ObjFiber*)0)->stackCapacity) == 4 &&\n"
+    "    sizeof(((ObjFiber*)0)->frameCapacity) == 4 &&\n"
+    "    sizeof(((WrenVM*)0)->aotDirectDepth) == 4 &&\n"
+    "    WREN_AOT_MAX_DIRECT_DEPTH == %d &&\n"
     "    offsetof(ObjModule, variables) + offsetof(ValueBuffer, data) == %u &&\n"
     "    offsetof(ObjUpvalue, value) == %u && offsetof(ObjInstance, fields) == %u &&\n"
     "    offsetof(WrenVM, debugLineHook) == %u && offsetof(WrenVM, lastModule) == %u &&\n"
@@ -53,6 +68,14 @@ void aotWriteLayoutCheck(AotBuffer* out, const char* platform,
     (unsigned)OFF_FIBER_OPENUPVALUES,
     (unsigned)OFF_CLOSURE_FN, (unsigned)OFF_CLOSURE_UPVALUES,
     (unsigned)OFF_FN_CODE, (unsigned)OFF_FN_CONSTANTS, (unsigned)OFF_FN_MODULE,
+    (unsigned)OFF_FN_AOTCACHE, (unsigned)SIZE_CALL_CACHE,
+    (unsigned)OFF_CACHE_CLOSURE, (unsigned)OFF_CACHE_PRIMITIVE,
+    (unsigned)OFF_FN_AOT, (unsigned)OFF_FN_AOTACCESSOR,
+    (unsigned)OFF_FN_MAXSLOTS, (unsigned)OFF_AOTFN_ENTRY,
+    (unsigned)OFF_OBJ_CLASS, (unsigned)OFF_FIBER_STACK,
+    (unsigned)OFF_FIBER_STACKCAPACITY, (unsigned)OFF_FIBER_FRAMECAPACITY,
+    (unsigned)OFF_VM_AOTDIRECTDEPTH, (unsigned)OFF_VM_CACHEDCALLS,
+    WREN_AOT_MAX_DIRECT_DEPTH,
     (unsigned)OFF_MODULE_VARIABLES, (unsigned)OFF_UPVALUE_VALUE,
     (unsigned)OFF_INSTANCE_FIELDS, (unsigned)OFF_VM_DEBUGLINEHOOK,
     (unsigned)OFF_VM_LASTMODULE,

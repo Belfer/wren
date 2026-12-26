@@ -105,6 +105,13 @@ typedef struct
   WirNumOp numOp;
   // For WIR_CALL: the quick helper to try first, if any.
   WirQuickOp quickOp;
+  // For WIR_CALL: the call site's index into ObjFn.aotCache, counting every
+  // CODE_CALL_* in bytecode order, as wrenAotCountCallSites() does.
+  int site;
+  // For WIR_CALL: whether to go through the site's cache. Not for calls to
+  // Num operators: their receivers are nearly always Nums or core objects,
+  // which a cache can't help, so the check would only cost.
+  bool useCache;
 
   // The bytecode instruction this came from, and the one after it.
   int offset;

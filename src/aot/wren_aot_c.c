@@ -189,8 +189,17 @@ static void emitInst(AotBuffer* out, const WirInst* inst)
                         "  else\n",
                         wirQuickHelper(inst->quickOp), inst->base, inst->base);
       }
-      aotBufferPrintf(out, "  WREN_AOT_CALL(%d, %d, %d, %d, %d, NULL);\n",
-                      inst->next, d, inst->base, inst->argc, inst->operand);
+      if (inst->useCache)
+      {
+        aotBufferPrintf(out, "  WREN_AOT_CALL_CACHED(%d, %d, %d, %d, %d, %d);\n",
+                        inst->next, d, inst->base, inst->argc, inst->operand,
+                        inst->site);
+      }
+      else
+      {
+        aotBufferPrintf(out, "  WREN_AOT_CALL(%d, %d, %d, %d, %d, NULL);\n",
+                        inst->next, d, inst->base, inst->argc, inst->operand);
+      }
       if (inst->numOp == WIR_NUM_NONE && inst->quickOp != WIR_QUICK_NONE)
       {
         aotBufferPrintf(out, "  }\n");

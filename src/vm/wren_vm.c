@@ -2194,19 +2194,19 @@ static int aotEnterPushedFrame(WrenVM* vm, ObjFiber* fiber)
   return status == WREN_AOT_RETURN ? WREN_AOT_CONTINUE : status;
 }
 
-int wrenAotCall(WrenVM* vm, ObjFiber* fiber, Value* args, int numArgs,
-                int symbol, ObjClass* classObj)
+#if defined(_MSC_VER)
+  #define AOT_FORCE_INLINE static __forceinline
+#elif defined(__GNUC__) || defined(__clang__)
+  #define AOT_FORCE_INLINE static inline __attribute__((always_inline))
+#else
+  #define AOT_FORCE_INLINE static inline
+#endif
+
+// Calls [method], found for the call's symbol. The body of wrenAotCall and
+// wrenAotCallFill after the lookup, inlined into both.
+AOT_FORCE_INLINE int aotCallMethod(WrenVM* vm, ObjFiber* fiber, Value* args,
+                                   int numArgs, Method* method)
 {
-  if (classObj == NULL) classObj = wrenGetClassInline(vm, args[0]);
-
-  Method* method;
-  if (symbol >= classObj->methods.count ||
-      (method = &classObj->methods.data[symbol])->type == METHOD_NONE)
-  {
-    methodNotFound(vm, classObj, symbol);
-    return WREN_AOT_ERROR;
-  }
-
   switch (method->type)
   {
     case METHOD_PRIMITIVE:
@@ -2286,6 +2286,60 @@ int wrenAotCall(WrenVM* vm, ObjFiber* fiber, Value* args, int numArgs,
   }
 
   return WREN_AOT_ERROR;
+}
+
+int wrenAotCall(WrenVM* vm, ObjFiber* fiber, Value* args, int numArgs,
+                int symbol, ObjClass* classObj)
+{
+  if (classObj == NULL) classObj = wrenGetClassInline(vm, args[0]);
+
+  Method* method;
+  if (symbol >= classObj->methods.count ||
+      (method = &classObj->methods.data[symbol])->type == METHOD_NONE)
+  {
+    methodNotFound(vm, classObj, symbol);
+    return WREN_AOT_ERROR;
+  }
+  return aotCallMethod(vm, fiber, args, numArgs, method);
+}
+
+int wrenAotCallSite(WrenVM* vm, ObjFiber* fiber, Value* args, int numArgs,
+                    int symbol, WrenAotCallCache* cache)
+{
+  return wrenAotCallCached(vm, fiber, args, numArgs, symbol, cache);
+}
+
+int wrenAotCallFill(WrenVM* vm, ObjFiber* fiber, Value* args, int numArgs,
+                    int symbol, WrenAotCallCache* cache)
+{
+  ObjClass* classObj = wrenGetClassInline(vm, args[0]);
+
+  Method* method;
+  if (symbol >= classObj->methods.count ||
+      (method = &classObj->methods.data[symbol])->type == METHOD_NONE)
+  {
+    methodNotFound(vm, classObj, symbol);
+    return WREN_AOT_ERROR;
+  }
+
+  if (IS_OBJ(args[0]))
+  {
+    if (method->type == METHOD_BLOCK &&
+        (method->as.closure->fn->aot != NULL ||
+         method->as.closure->fn->aotAccessor != WREN_AOT_ACCESSOR_NONE))
+    {
+      cache->classObj = classObj;
+      cache->closure = method->as.closure;
+      cache->primitive = NULL;
+    }
+    else if (method->type == METHOD_PRIMITIVE)
+    {
+      cache->classObj = classObj;
+      cache->closure = NULL;
+      cache->primitive = method->as.primitive;
+    }
+  }
+  return aotCallMethod(vm, fiber, args, numArgs, method);
 }
 
 int wrenAotReturn(WrenVM* vm, ObjFiber* fiber, Value result)

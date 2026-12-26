@@ -323,13 +323,17 @@ static bool lower(Analysis* a, const WirOptions* options, WirFunction* f)
 {
   ObjFn* fn = a->fn;
 
+  // Unreachable calls still take a site number, so the numbering matches
+  // wrenAotCountCallSites().
+  int site = 0;
   for (int index = 0; index < a->count; index++)
   {
     int depth = a->depth[index];
-    if (depth < 0) continue; // Unreachable.
-
     int offset = a->offsets[index];
     Code op = (Code)a->code[offset];
+    int callSite = isCall(op) ? site++ : -1;
+    if (depth < 0) continue; // Unreachable.
+
     int line = offset < fn->debug->sourceLines.count
              ? fn->debug->sourceLines.data[offset] : 0;
 
@@ -349,10 +353,12 @@ static bool lower(Analysis* a, const WirOptions* options, WirFunction* f)
       inst->base = depth - argc;
       inst->argc = argc;
       inst->operand = offset + 1;
+      inst->site = callSite;
       if (isSuper(op)) inst->index = u16(a, offset + 3);
       else
       {
         inst->numOp = classifyNumOp(options, u16(a, offset + 1), argc);
+        inst->useCache = inst->numOp == WIR_NUM_NONE;
         inst->quickOp = classifyQuickOp(options, u16(a, offset + 1), argc);
       }
     }

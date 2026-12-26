@@ -101,6 +101,17 @@ void wrenAotAttach(WrenVM* vm, ObjFn* fn, const char* source);
 int wrenAotCall(WrenVM* vm, ObjFiber* fiber, Value* args, int numArgs,
                 int symbol, ObjClass* classObj);
 
+// wrenAotCall for a call site whose cache missed: makes the call, and first
+// records the receiver's class and method in [cache] when the method is one
+// a cache hit can run (a block method with native code, a plain accessor, or
+// a primitive).
+int wrenAotCallFill(WrenVM* vm, ObjFiber* fiber, Value* args, int numArgs,
+                    int symbol, WrenAotCallCache* cache);
+
+// The number of call sites in [fn]: CODE_CALL_* instructions before
+// CODE_END, reachable or not. Site numbers count them in bytecode order.
+int wrenAotCountCallSites(ObjFn* fn);
+
 // Returns [result] from the top frame of [fiber].
 int wrenAotReturn(WrenVM* vm, ObjFiber* fiber, Value result);
 
@@ -209,6 +220,79 @@ Value wrenAotGetModuleVariable(WrenVM* vm, ObjModule* module, Value name);
         return WREN_AOT_RETURN;                                                \
       }                                                                        \
       return wrenAotReturn(vm, fiber, aotResult_);                             \
+    } while (false)
+
+// A call through the site's cache. On a hit (the receiver is an object of the
+// cached class), a primitive is called directly, an accessor is done in place,
+// and a block method's frame is pushed and its native code called here, all
+// with no lookup. Anything else, and any case that needs more room, goes to
+// wrenAotCallFill.
+static inline int wrenAotCallCached(WrenVM* vm, ObjFiber* fiber, Value* args,
+                                    int numArgs, int symbol,
+                                    WrenAotCallCache* cache)
+{
+  if (IS_OBJ(args[0]) && AS_OBJ(args[0])->classObj == cache->classObj &&
+      !vm->debugLineHook)
+  {
+    ObjClosure* closure = cache->closure;
+    if (closure == NULL)
+    {
+      vm->aotStats.cachedCalls++;
+      if (!cache->primitive(vm, args)) return WREN_AOT_FRAME;
+      fiber->stackTop -= numArgs - 1;
+      return WREN_AOT_CONTINUE;
+    }
+    ObjFn* callee = closure->fn;
+    if (callee->aotAccessor == WREN_AOT_ACCESSOR_GETTER)
+    {
+      args[0] = AS_INSTANCE(args[0])->fields[callee->code.data[1]];
+      fiber->stackTop -= numArgs - 1;
+      vm->aotStats.cachedCalls++;
+      return WREN_AOT_CONTINUE;
+    }
+    if (callee->aotAccessor == WREN_AOT_ACCESSOR_SETTER)
+    {
+      AS_INSTANCE(args[0])->fields[callee->code.data[2]] = args[1];
+      args[0] = args[1];
+      fiber->stackTop -= numArgs - 1;
+      vm->aotStats.cachedCalls++;
+      return WREN_AOT_CONTINUE;
+    }
+    if (fiber->numFrames < fiber->frameCapacity &&
+        fiber->stackCapacity >=
+            (int)(fiber->stackTop - fiber->stack) + callee->maxSlots &&
+        vm->aotDirectDepth < WREN_AOT_MAX_DIRECT_DEPTH)
+    {
+      CallFrame* frame = &fiber->frames[fiber->numFrames++];
+      frame->stackStart = fiber->stackTop - numArgs;
+      frame->closure = closure;
+      frame->ip = callee->code.data;
+      vm->aotStats.cachedCalls++;
+      vm->aotDirectDepth++;
+      int status = callee->aot->entry(vm, fiber, frame);
+      vm->aotDirectDepth--;
+      return status == WREN_AOT_RETURN ? WREN_AOT_CONTINUE : status;
+    }
+  }
+  return wrenAotCallFill(vm, fiber, args, numArgs, symbol, cache);
+}
+
+// wrenAotCallCached as a function, for the machine code backends.
+int wrenAotCallSite(WrenVM* vm, ObjFiber* fiber, Value* args, int numArgs,
+                    int symbol, WrenAotCallCache* cache);
+
+#define WREN_AOT_CALL_CACHED(next, depth, base, argc, symbolOff, site)        \
+    do                                                                         \
+    {                                                                          \
+      int aotStatus_;                                                          \
+      WREN_AOT_SAVE(next);                                                     \
+      WREN_AOT_SYNC(depth);                                                    \
+      aotStatus_ = wrenAotCallCached(vm, fiber, S + (base), (argc),            \
+                                     WREN_AOT_U16(symbolOff),                  \
+                                     &fn->aotCache[site]);                     \
+      if (aotStatus_ != WREN_AOT_CONTINUE) return aotStatus_;                  \
+      WREN_AOT_RELOAD();                                                       \
+      WREN_AOT_DEBUG_CHECK();                                                  \
     } while (false)
 
 #define WREN_AOT_CHECK_ERROR()                                                 \

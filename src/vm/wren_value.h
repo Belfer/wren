@@ -284,6 +284,12 @@ typedef struct
   // A WrenAotAccessor: whether the method is a plain field getter or setter,
   // which wrenAotCall does without a frame. Set when the module attaches.
   uint8_t aotAccessor;
+
+  // One entry per call site (CODE_CALL_*, in bytecode order), for native
+  // code to remember the class it last called a method on. Allocated when the
+  // module attaches; NULL for a function with no native code.
+  struct sWrenAotCallCache* aotCache;
+  int aotCacheCount;
 #endif
 } ObjFn;
 
@@ -299,6 +305,19 @@ typedef struct
   // The upvalues this function has closed over.
   ObjUpvalue* upvalues[FLEXIBLE_ARRAY];
 } ObjClosure;
+
+#if WREN_AOT
+// A call site's cache (see ObjFn.aotCache): the receiver class native code
+// last called the site's method on, and that method: [closure] for a block
+// method with native code or a plain accessor, otherwise [primitive] for a
+// primitive. classObj is NULL when empty.
+typedef struct sWrenAotCallCache
+{
+  ObjClass* classObj;
+  ObjClosure* closure;
+  Primitive primitive;
+} WrenAotCallCache;
+#endif
 
 typedef struct
 {

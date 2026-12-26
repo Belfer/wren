@@ -1049,3 +1049,167 @@ New tests, run on every runner:
   milestone changed.
 - Linux timings were not taken. The shared Linux machine was running a
   kernel build at the time, at a load of about 10.
+
+## 18. Milestone 8: status
+
+Milestone 8 takes on what section 17 left: the generic dispatch in
+`wrenAotCall`, still 40–50% of the samples on call-heavy benchmarks. Each
+call site now remembers the receiver class it last saw, and native code
+calls straight into the method when the class matches.
+
+### What changed
+
+- **Call site caches.** Every function with native code gets an array of
+  `WrenAotCallCache` entries, one per `CODE_CALL_*` instruction, in
+  `ObjFn.aotCache`. The array is allocated when the module attaches. An
+  entry holds a class and the method closure it resolved to. Site numbers
+  count call instructions in bytecode order, up to `CODE_END`, reachable or
+  not. Both the tool (`WirInst.site`) and the VM
+  (`wrenAotCountCallSites`) count that way, and the shape hash already
+  guarantees they see the same bytecode. The cache lives with the VM's
+  objects, not in the native code, so no backend needs writable data in its
+  object file, and two VMs never share an entry.
+- **What a hit does.** A hit needs three things: the line hook is off, the
+  receiver is an object, and its class is the cached class.
+  - A getter or setter reads or writes the field in place, as in
+    milestone 7.
+  - A block method with native code gets its frame pushed and its entry
+    called directly, if the fiber has room for the frame and the stack and
+    the direct call depth is under the limit.
+
+  - A primitive is called directly.
+
+  Everything else is a miss. A miss calls `wrenAotCallFill`, which looks
+  the method up once, records it if it is one a hit can run, and calls it. A cache holds one class: a
+  site that sees several classes in turn just refills on each change.
+  Receivers that are not objects (`Num`, `Bool`, `null`) always miss.
+  Their common operators have fast paths of their own.
+- **Per backend.**
+  - The C backend's `WREN_AOT_CALL_CACHED` uses `wrenAotCallCached`, a
+    static inline function in `wren_aot.h`, so the C compiler inlines the
+    whole hit path.
+  - The x64 and a64 backends emit the hit path as machine code, ahead of a
+    call to `wrenAotCallSite`, the out-of-line version used on a miss: the
+    class check, the accessors, the frame push, and an indirect call to the
+    callee's entry.
+  - Under the System V test target on Windows, entries are Win64 thunks,
+    so that target always calls the helper.
+  - `super` calls still go through `wrenAotCall`, since their class is
+    fixed.
+  - Calls to `Num` operators (`==`, `+`, `<` and the rest) don't use the
+    cache. Their receivers are nearly always numbers, which have a fast
+    path of their own, or core objects such as strings. There the check
+    only cost time: `string_equals` ran at 0.7× milestone 7 until these
+    sites went back to calling `wrenAotCall`.
+- **The GC.** `blackenFn` marks the classes and closures in a function's
+  caches. A cached class therefore stays alive as long as the function
+  does, and its address can never be reused for a new class that would
+  match a stale entry. The arrays come straight from the host's allocator,
+  so attaching can't start a collection while the new functions are not
+  yet rooted. The GC still counts them as the function's memory, and they
+  are freed with it.
+- **Layout check.** The generated glue now also checks the offsets the hit
+  path reads (`ObjFn.aotCache`, `aot`, `aotAccessor`, `maxSlots`,
+  `Obj.classObj`, the fiber's stack and frame capacities,
+  `WrenVM.aotDirectDepth` and the stats counter) and
+  `WREN_AOT_MAX_DIRECT_DEPTH`.
+- **Stats.** `WrenAotStats.cachedCalls` counts hits, printed by the test
+  runner as `cached=`. On `delta_blue`, 4,250,615 of its calls hit.
+
+### How the design was chosen
+
+Measured on the C backend first, on Windows, against milestone 7:
+- The cache with the hit path inline: 6–14% faster on `fib`,
+  `delta_blue`, `method_call` and `binary_trees`.
+- The same hit path as one out-of-line function, which is what calling it
+  from machine code would cost: about half the gain (4–7%).
+- So the machine backends emit the hit path inline. On x64, adding the
+  accessors to the inline path took `delta_blue` from 1.06× to 1.19× over
+  milestone 7, since most of its calls are getters.
+
+Benchmarks that call primitives showed what a miss costs. At first, a miss
+checked the cache twice and looked the method up twice. That made
+`string_equals` 0.7× and `for` 0.9× milestone 7. Three changes fixed it:
+- one lookup per miss, with the dispatch forced inline;
+- primitives in the cache, so `list.add` hits too;
+- no cache at `Num` operator sites.
+
+After those, no benchmark is slower than milestone 7.
+
+**Large functions on AArch64.** The inline hit path makes code bigger. The
+top-level function of `test/language/method/many_methods.wren` grew past
+the 1 MB reach of A64 conditional branches, and the a64 backend refused
+it. Two kinds of branch can be that far away: those to the shared exits at
+the start of the function, and the entry dispatch's branches to resume
+points. When the target is out of range, they now branch over an
+unconditional `B`, which reaches 128 MB. Only re-entries and far functions
+pay for the extra branch.
+
+### How it was tested
+
+- `test/language/call_cache/new_class_each_time.wren`: one set of call
+  sites meets a newly defined class on every iteration (classes defined
+  inside a method), with `System.gc()` between.
+- `test/language/call_cache/primitives.wren`: a cached primitive that
+  switches fibers (`fiber.call()`, 100 times at one site), one that fails
+  after succeeding at the same site, and sites that alternate between a
+  primitive and a method with native code.
+- `test/language/call_cache/polymorphic.wren`:
+  - one site sees eight receivers in turn: a base class, a subclass that
+    overrides a plain getter with a method, a subclass that inherits it,
+    and an unrelated class with the same names
+  - static methods through metaclasses
+  - non-object and core receivers
+  - a site that ends with a receiver lacking the method
+- The existing tests already cover the rest: the debugger test (calls with
+  the line hook on), `deep_recursion.wren` (stack and frame growth, and the
+  depth limit, on cached calls), and the accessor tests from section 17.
+
+### Results
+
+- Windows (VS 2022): 882/882 in Release and Debug on the interpreter, the
+  C backend and the x64 backend. Linux (gcc 13.3), Release: the same three,
+  882/882. AArch64 under qemu, Release: the C backend via clang and the a64
+  backend, 882/882.
+- `util/aot_coverage.py`, the same on every backend and system: 2,624
+  functions attached, 0 rejected, 928,988 native entries, 27 intended
+  fallbacks.
+- GC stress (Windows): the same 8 known failures on every runner, plus
+  crashes in a few `test/api` tests on some runs. The plain interpreter
+  crashes in them too. 30 runs each of `call_wren_call_root`, `new_vm` and
+  `reset_stack_after_call_abort`:
+
+  | runner      | `call_wren_call_root` | `new_vm` | `reset_stack_after_call_abort` |
+  |-------------|----------------------:|---------:|-------------------------------:|
+  | interpreter |                    11 |        1 |                              1 |
+  | C backend   |                    17 |        2 |                              2 |
+  | x64         |                    27 |        1 |                              1 |
+
+  On a throwaway copy with branch `gc-stress-fix` applied, every one of
+  those runs passed on every runner (0/30 each). Only the four known
+  stress timeouts were left. The crashes are the VM bug that branch fixes,
+  not the caches. The call cache tests passed every one of 30 stress runs
+  on each runner.
+- Speed against milestone 7. Each figure is the benchmark's own `elapsed`
+  time, best of 7, with old and new runs alternating. The interpreter
+  column shows the noise, because its code did not change.
+
+  | benchmark       | Linux x64 | Linux C (gcc) | Windows x64 | Windows C (MSVC) | interpreter |
+  |-----------------|----------:|--------------:|------------:|-----------------:|------------:|
+  | `fib`           |     1.31× |         1.20× |       1.21× |            1.07× |  0.99–1.00× |
+  | `delta_blue`    |     1.30× |         1.23× |       1.29× |            1.11× |  0.99–1.03× |
+  | `method_call`   |     1.18× |         1.11× |       1.23× |            1.08× |  1.01×      |
+  | `binary_trees`  |     1.01× |         1.08× |       1.09× |            1.04× |  1.00×      |
+  | `for`           |     1.07× |         1.07× |       1.06× |            1.03× |  1.02–1.18× |
+  | `map_numeric`   |     1.02× |         1.01× |       1.01× |            0.99× |  0.99–1.01× |
+  | `string_equals` |     1.01× |         0.97× |       0.99× |            1.01× |  0.99–1.16× |
+
+  Against the C backend in absolute time: on Windows, the x64 backend is
+  now faster than MSVC's output on every benchmark here except
+  `string_equals`, where they are level. For example,
+  `fib` 60 against 68 ms and `delta_blue` 59 against 63 ms. On Linux it
+  beats gcc on `delta_blue` (66 against 68 ms), is level on `fib` (81
+  against 80 ms), and trails on `method_call` (64 against 62 ms) and
+  `binary_trees` (177 against 155 ms). gcc keeps values in registers
+  across the allocation-heavy loops of `binary_trees`, and the x64 backend
+  does not.

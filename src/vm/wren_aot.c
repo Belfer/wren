@@ -195,11 +195,40 @@ static WrenAotAccessor classifyAccessor(ObjFn* fn)
   return WREN_AOT_ACCESSOR_NONE;
 }
 
+int wrenAotCountCallSites(ObjFn* fn)
+{
+  int sites = 0;
+  int ip = 0;
+  while (ip < fn->code.count)
+  {
+    Code op = (Code)fn->code.data[ip];
+    if (op == CODE_END) break;
+    if (op >= CODE_CALL_0 && op <= CODE_CALL_16) sites++;
+    ip += wrenAotInstructionSize(fn, ip);
+  }
+  return sites;
+}
+
+// Gives [fn] its call site caches. Allocated straight from the host's
+// allocator, not wrenReallocate, so attaching never starts a collection while
+// the new functions aren't rooted yet. The GC still counts them (blackenFn).
+static void allocateCallCache(WrenVM* vm, ObjFn* fn)
+{
+  int sites = wrenAotCountCallSites(fn);
+  if (sites == 0) return;
+  size_t size = sizeof(WrenAotCallCache) * (size_t)sites;
+  fn->aotCache = (WrenAotCallCache*)vm->config.reallocateFn(NULL, size,
+                                                            vm->config.userData);
+  if (fn->aotCache == NULL) return;
+  memset(fn->aotCache, 0, size);
+  fn->aotCacheCount = sites;
+}
+
 // Walks [fn] and its nested functions in wrenAotCollectFunctions() order.
 // Checks each against [module]'s records, and attaches them when [attach] is
 // true. Returns false on the first mismatch.
-static bool walkModule(ObjFn* fn, const WrenAotModule* module, int* index,
-                       bool attach)
+static bool walkModule(WrenVM* vm, ObjFn* fn, const WrenAotModule* module,
+                       int* index, bool attach)
 {
   if (*index >= module->numFunctions) return false;
   const WrenAotFunction* record = &module->functions[*index];
@@ -209,6 +238,7 @@ static bool walkModule(ObjFn* fn, const WrenAotModule* module, int* index,
   {
     fn->aot = record->entry != NULL ? record : NULL;
     fn->aotAccessor = (uint8_t)classifyAccessor(fn);
+    if (fn->aot != NULL) allocateCallCache(vm, fn);
   }
   else if (record->entry != NULL && record->shapeHash != wrenAotHashFn(fn))
   {
@@ -218,7 +248,7 @@ static bool walkModule(ObjFn* fn, const WrenAotModule* module, int* index,
   for (int i = 0; i < fn->constants.count; i++)
   {
     Value constant = fn->constants.data[i];
-    if (IS_FN(constant) && !walkModule(AS_FN(constant), module, index, attach))
+    if (IS_FN(constant) && !walkModule(vm, AS_FN(constant), module, index, attach))
     {
       return false;
     }
@@ -240,7 +270,7 @@ void wrenAotAttach(WrenVM* vm, ObjFn* fn, const char* source)
     if (module->sourceHash != hash || module->sourceLength != length) continue;
 
     int index = 0;
-    if (!walkModule(fn, module, &index, false) ||
+    if (!walkModule(vm, fn, module, &index, false) ||
         index != module->numFunctions)
     {
       vm->aotStats.modulesRejected++;
@@ -248,7 +278,7 @@ void wrenAotAttach(WrenVM* vm, ObjFn* fn, const char* source)
     }
 
     index = 0;
-    walkModule(fn, module, &index, true);
+    walkModule(vm, fn, module, &index, true);
 
     vm->aotStats.modulesAttached++;
     for (int f = 0; f < module->numFunctions; f++)

@@ -27,7 +27,7 @@
 
 enum
 {
-  X0 = 0, X1, X2, X3, X4, X5, X6, X7,
+  X0 = 0, X1, X2, X3, X4, X5, X6, X7, X8, X9, X10, X11, X12,
   X15 = 15, X16 = 16, X17 = 17,
   X19 = 19, X20, X21, X22, X23, X24, X25, X26,
   FP = 29, LR = 30,
@@ -348,6 +348,39 @@ static uint32_t cbz64(A64* a, int rt)  { uint32_t p = here(a); emit(a, 0xB400000
 static void bTo(A64* a, uint32_t target) { patchTo(a, b(a), target); }
 static void bcondTo(A64* a, int cond, uint32_t target) { patchTo(a, bcond(a, cond), target); }
 
+// Conditional branches reach 1 MB. For a target already emitted (the shared
+// exits at the start of the function) that is further away, these branch
+// over an unconditional B instead, which reaches 128 MB.
+static bool inConditionalRange(A64* a, uint32_t target)
+{
+  int64_t delta = ((int64_t)target - (int64_t)here(a)) / 4;
+  return delta >= -(1 << 18) && delta < (1 << 18);
+}
+
+static void bcondFar(A64* a, int cond, uint32_t target)
+{
+  if (inConditionalRange(a, target))
+  {
+    bcondTo(a, cond, target);
+    return;
+  }
+  uint32_t skip = bcond(a, cond ^ 1);
+  bTo(a, target);
+  patchHere(a, skip);
+}
+
+static void cbnz32Far(A64* a, int rt, uint32_t target)
+{
+  if (inConditionalRange(a, target))
+  {
+    patchTo(a, cbnz32(a, rt), target);
+    return;
+  }
+  uint32_t skip = cbz32(a, rt);
+  bTo(a, target);
+  patchHere(a, skip);
+}
+
 // A branch to the native code for bytecode offset [target].
 static void addFixup(A64* a, uint32_t position, int target)
 {
@@ -447,18 +480,18 @@ static void checkError(A64* a)
   load(a, X0, FIBER, OFF_FIBER_ERROR);
   eorImm(a, X0, X0, VAL_QNAN);
   cmpImm12(a, X0, 1);
-  bcondTo(a, COND_NE, a->errorExit);
+  bcondFar(a, COND_NE, a->errorExit);
 }
 
 static void returnIfStatus(A64* a)
 {
-  patchTo(a, cbnz32(a, X0), a->epilogue);
+  cbnz32Far(a, X0, a->epilogue);
 }
 
 static void debugCheck(A64* a)
 {
   mem(a, &LDRB, X0, VM, OFF_VM_DEBUGLINEHOOK);
-  patchTo(a, cbnz32(a, X0), a->interpretExit);
+  cbnz32Far(a, X0, a->interpretExit);
 }
 
 // Helper call arguments ----------------------------------------------------------------
@@ -475,6 +508,7 @@ typedef enum
   ARG_CODE_ADDR,   // code + value.
   ARG_CODE_U16,    // The big-endian u16 at code + value.
   ARG_MODULE,      // fn->module.
+  ARG_CALL_CACHE,  // &fn->aotCache[value].
   ARG_LAST_MODULE  // vm->lastModule.
 } ArgKind;
 
@@ -508,6 +542,10 @@ static void loadArg(A64* a, int rd, Arg arg)
     case ARG_CODE_ADDR:   addImm(a, rd, CODE, arg.value); break;
     case ARG_CODE_U16:    loadU16BigEndian(a, rd, CODE, arg.value); break;
     case ARG_MODULE:      load(a, rd, FN, OFF_FN_MODULE); break;
+    case ARG_CALL_CACHE:
+      load(a, rd, FN, OFF_FN_AOTCACHE);
+      addImm(a, rd, rd, (int64_t)arg.value * (int64_t)SIZE_CALL_CACHE);
+      break;
     case ARG_LAST_MODULE: load(a, rd, VM, OFF_VM_LASTMODULE); break;
   }
 }
@@ -626,6 +664,164 @@ static bool emitNumFastPath(A64* a, const WirInst* inst, uint32_t* slow1,
   return true;
 }
 
+static void cmpW0(A64* a, int value);
+
+// 32- and 64-bit counters in memory: [rn + offset] += delta, through [rt].
+static void addToWord(A64* a, int rt, int rn, int64_t offset, int delta)
+{
+  mem(a, &LDRSW, rt, rn, offset);
+  addImm(a, rt, rt, delta);
+  mem(a, &STRW, rt, rn, offset);
+}
+
+static void addToDword(A64* a, int rt, int rn, int64_t offset, int delta)
+{
+  load(a, rt, rn, offset);
+  addImm(a, rt, rt, delta);
+  store(a, rn, offset, rt);
+}
+
+// A call site cache hit, inline: when the receiver is an object of the class
+// in the site's cache, calls a cached primitive directly, does a cached
+// accessor in place, or pushes the frame of a cached block method and calls
+// its entry directly, like wrenAotCallCached in wren_aot.h. Leaves the status in W0 (CONTINUE for a plain return) and
+// returns a branch to patch to the status check; any miss falls through to
+// the code emitted next. Needs ip saved and stack synced.
+static uint32_t emitCachedCall(A64* a, const WirInst* inst)
+{
+  uint32_t miss[8];
+  int misses = 0;
+
+  // Not while the line hook is on: the callee must see it on entry anyway,
+  // and accessors would hide their line.
+  mem(a, &LDRB, X0, VM, OFF_VM_DEBUGLINEHOOK);
+  miss[misses++] = cbnz32(a, X0);
+
+  // X0 = the receiver's Obj, if it is one.
+  loadSlot(a, X0, inst->base);
+  movImm(a, X1, VAL_QNAN | VAL_SIGN);
+  alu(a, 0x8A, X2, X0, X1);                                   // AND
+  cmpReg(a, X2, X1);
+  miss[misses++] = bcond(a, COND_NE);
+  maskObject(a, X0);
+
+  // X1 = &fn->aotCache[site]; compare its class with the receiver's.
+  load(a, X1, FN, OFF_FN_AOTCACHE);
+  addImm(a, X1, X1, (int64_t)inst->site * (int64_t)SIZE_CALL_CACHE);
+  load(a, X2, X0, OFF_OBJ_CLASS);
+  load(a, X3, X1, 0);
+  cmpReg(a, X2, X3);
+  miss[misses++] = bcond(a, COND_NE);
+
+  // No closure: a primitive. primitive(vm, args) returns false after an
+  // error or a change of fiber or frames.
+  load(a, X9, X1, OFF_CACHE_CLOSURE);
+  uint32_t closure = here(a);
+  emit(a, 0xB5000000u | (uint32_t)X9);                       // CBNZ X9
+  load(a, X12, X1, OFF_CACHE_PRIMITIVE);
+  addToDword(a, X2, VM, OFF_VM_CACHEDCALLS, 1);
+  addImm(a, X1, STACK, slotOffset(inst->base));
+  movReg(a, X0, VM);
+  emit(a, 0xD63F0000u | ((uint32_t)X12 << 5));               // BLR X12
+  emit(a, 0x53001C00u);                                       // UXTB W0, W0
+  uint32_t primitiveFailed = cbz32(a, X0);
+  syncStack(a, inst->base + 1);
+  movImm(a, X0, 0);
+  uint32_t primitiveDone = b(a);
+  patchHere(a, primitiveFailed);
+  movImm(a, X0, WREN_AOT_FRAME);
+  uint32_t primitiveFrame = b(a);
+  patchHere(a, closure);
+
+  // X9 = the closure, X10 = its fn.
+  load(a, X10, X9, OFF_CLOSURE_FN);
+  mem(a, &LDRB, X3, X10, OFF_FN_AOTACCESSOR);
+  uint32_t block = cbz32(a, X3);
+
+  // An accessor: the field index is the byte after its first instruction's
+  // opcode (getter) or second's (setter), X0 still holds the instance.
+  load(a, X8, X10, OFF_FN_CODE);
+  addImm(a, X5, X0, OFF_INSTANCE_FIELDS);
+  cmpImm12(a, X3, WREN_AOT_ACCESSOR_GETTER);
+  uint32_t setter = bcond(a, COND_NE);
+  mem(a, &LDRB, X4, X8, 1);
+  loadIndexed(a, X6, X5, X4);
+  storeSlot(a, inst->base, X6);
+  uint32_t accessed = b(a);
+  patchHere(a, setter);
+  mem(a, &LDRB, X4, X8, 2);
+  loadSlot(a, X6, inst->base + 1);
+  storeIndexed(a, X5, X4, X6);
+  storeSlot(a, inst->base, X6);
+  patchHere(a, accessed);
+  syncStack(a, inst->base + 1);
+  addToDword(a, X1, VM, OFF_VM_CACHEDCALLS, 1);
+  movImm(a, X0, 0);
+  uint32_t accessorDone = b(a);
+  patchHere(a, block);
+
+  // Room for a frame: numFrames < frameCapacity.
+  mem(a, &LDRSW, X4, FIBER, OFF_FIBER_NUMFRAMES);
+  mem(a, &LDRSW, X5, FIBER, OFF_FIBER_FRAMECAPACITY);
+  cmpReg(a, X4, X5);
+  miss[misses++] = bcond(a, COND_GE);
+
+  // Room on the stack, in bytes:
+  // (stackTop - stack) + maxSlots * 8 <= stackCapacity * 8.
+  load(a, X5, FIBER, OFF_FIBER_STACKTOP);
+  load(a, X6, FIBER, OFF_FIBER_STACK);
+  alu(a, 0xCB, X5, X5, X6);                                   // SUB
+  mem(a, &LDRSW, X6, X10, OFF_FN_MAXSLOTS);
+  emit(a, 0x8B000C00u | ((uint32_t)X6 << 16) | ((uint32_t)X5 << 5) |
+          (uint32_t)X5);                                      // ADD X5, X5, X6, LSL #3
+  mem(a, &LDRSW, X6, FIBER, OFF_FIBER_STACKCAPACITY);
+  emit(a, 0xEB000C1Fu | ((uint32_t)X6 << 16) | ((uint32_t)X5 << 5)); // CMP X5, X6, LSL #3
+  miss[misses++] = bcond(a, COND_GT);
+
+  // Under the direct call depth limit.
+  mem(a, &LDRSW, X6, VM, OFF_VM_AOTDIRECTDEPTH);
+  cmpImm12(a, X6, WREN_AOT_MAX_DIRECT_DEPTH);
+  miss[misses++] = bcond(a, COND_GE);
+
+  // X11 = &fiber->frames[numFrames++] (X4 holds numFrames).
+  load(a, X11, FIBER, OFF_FIBER_FRAMES);
+  movImm(a, X12, SIZE_FRAME);
+  emit(a, 0x9B000000u | ((uint32_t)X12 << 16) | ((uint32_t)X11 << 10) |
+          ((uint32_t)X4 << 5) | (uint32_t)X11);               // MADD X11, X4, X12, X11
+  addImm(a, X4, X4, 1);
+  mem(a, &STRW, X4, FIBER, OFF_FIBER_NUMFRAMES);
+  addImm(a, X5, STACK, slotOffset(inst->base));
+  store(a, X11, OFF_FRAME_STACKSTART, X5);
+  store(a, X11, OFF_FRAME_CLOSURE, X9);
+  load(a, X5, X10, OFF_FN_CODE);
+  store(a, X11, OFF_FRAME_IP, X5);
+
+  addToDword(a, X5, VM, OFF_VM_CACHEDCALLS, 1);
+  addImm(a, X6, X6, 1);
+  mem(a, &STRW, X6, VM, OFF_VM_AOTDIRECTDEPTH);
+
+  // entry(vm, fiber, frame).
+  load(a, X12, X10, OFF_FN_AOT);
+  load(a, X12, X12, OFF_AOTFN_ENTRY);
+  movReg(a, X2, X11);
+  movReg(a, X0, VM);
+  movReg(a, X1, FIBER);
+  emit(a, 0xD63F0000u | ((uint32_t)X12 << 5));               // BLR X12
+
+  addToWord(a, X1, VM, OFF_VM_AOTDIRECTDEPTH, -1);
+  cmpW0(a, WREN_AOT_RETURN);
+  uint32_t keep = bcond(a, COND_NE);
+  movImm(a, X0, 0);
+  patchHere(a, keep);
+  patchHere(a, accessorDone);
+  patchHere(a, primitiveDone);
+  patchHere(a, primitiveFrame);
+  uint32_t done = b(a);
+
+  for (int i = 0; i < misses; i++) patchHere(a, miss[i]);
+  return done;
+}
+
 static void emitCall(A64* a, const WirInst* inst)
 {
   uint32_t slow1 = 0, slow2 = 0, done = 0;
@@ -657,9 +853,14 @@ static void emitCall(A64* a, const WirInst* inst)
   Arg args[6] = {
     VM_ARG, FIBER_ARG, arg(ARG_SLOT_ADDR, inst->base), arg(ARG_IMM, inst->argc),
     arg(ARG_CODE_U16, inst->operand),
-    inst->op == WIR_SUPER ? arg(ARG_CONST_OBJ, inst->index) : arg(ARG_IMM, 0)
+    inst->op == WIR_SUPER ? arg(ARG_CONST_OBJ, inst->index)
+    : inst->useCache      ? arg(ARG_CALL_CACHE, inst->site)
+                          : arg(ARG_IMM, 0)
   };
-  callHelper(a, "wrenAotCall", args, 6);
+  // A miss goes straight to wrenAotCallFill, which looks the method up once.
+  uint32_t cachedDone = inst->useCache ? emitCachedCall(a, inst) : 0;
+  callHelper(a, inst->useCache ? "wrenAotCallFill" : "wrenAotCall", args, 6);
+  if (cachedDone) patchHere(a, cachedDone);
   returnIfStatus(a);
   reloadFrame(a);
   debugCheck(a);
@@ -921,6 +1122,16 @@ static void cmpW0(A64* a, int value)
   }
 }
 
+// B.EQ to a resume point, which may be more than 1 MB further on in a large
+// function: an inverted branch over an unconditional B. Only re-entries pay
+// for it; a fresh call tests offset 0 first.
+static void beqLabelFar(A64* a, int target)
+{
+  uint32_t skip = bcond(a, COND_NE);
+  bLabel(a, target);
+  patchHere(a, skip);
+}
+
 // Entry dispatch: W0 holds frame->ip - code. Branches to the matching resume
 // point, or to the interpreter exit if there is none.
 static void emitDispatch(A64* a, const int* offsets, int count)
@@ -930,7 +1141,7 @@ static void emitDispatch(A64* a, const int* offsets, int count)
     for (int i = 0; i < count; i++)
     {
       cmpW0(a, offsets[i]);
-      bcondLabel(a, COND_EQ, offsets[i]);
+      beqLabelFar(a, offsets[i]);
     }
     bTo(a, a->interpretExit);
     return;
@@ -938,7 +1149,7 @@ static void emitDispatch(A64* a, const int* offsets, int count)
 
   int mid = count / 2;
   cmpW0(a, offsets[mid]);
-  bcondLabel(a, COND_EQ, offsets[mid]);
+  beqLabelFar(a, offsets[mid]);
   uint32_t toLeft = bcond(a, COND_LT);
   emitDispatch(a, offsets + mid + 1, count - mid - 1);
   patchHere(a, toLeft);
