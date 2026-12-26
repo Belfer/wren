@@ -1318,13 +1318,14 @@ takes unboxed arguments), the values around it can stay in registers.
    cache between those points. This is what keeps the GC, the debugger
    (section 7) and the interpreter handover correct with no new runtime
    machinery.
-2. **Entering at a resume point re-proves types.** When native code is
-   entered through the IP switch, the interpreter may have run the frame. The
-   entry for a resume point therefore re-checks the type facts the code
-   after it relies on, and jumps to the generic path if any fails. A call
-   that returns normally into native code keeps its facts, because a callee
-   can only write slots at or above its base, and the debugger only reads
-   (checked: neither the API nor ImWren writes frames).
+2. **Entering at a resume point re-checks guesses, not proofs.** When native
+   code is entered through the IP switch, the interpreter may have run the
+   frame. Proven facts still hold, because the interpreter runs the same
+   bytecode with the same meaning (corrected in 9a; the first version of this
+   plan re-checked everything). Guessed facts (rule 3) are re-checked on
+   entry, with a jump to the generic path if one fails. A callee can only
+   write slots at or above its base, and the debugger only reads (checked:
+   neither the API nor ImWren writes frames).
 3. **Every speculation has a guard and a generic path.** Facts that come from
    code (a constant, the result of a Num operator, a passed guard) are
    proofs. Facts about parameters, fields, module variables and call targets
@@ -1434,3 +1435,79 @@ test is that optimizer).
 - **Gains on real code.** The ceiling test used ideal benchmarks. Glue code
   that mostly calls the host (Gauntlet) won't move. The gains are for code
   that computes in Wren.
+
+
+## 21. Milestone 9a: status
+
+The type analysis is in, with a way to see its results and two ways to test
+them. Generated code doesn't use it yet; that is 9b.
+
+### What changed
+
+- `src/aot/wren_aot_types.c` (new, ~450 lines): `wirInferTypes()`, a forward
+  dataflow over WIR. Each live slot gets a set of kinds: Num, true, false,
+  null, String, Range, other object. All facts are proofs:
+  - constants (Nums and Strings, and the null and Bool constants that class
+    attributes store);
+  - `null`, `true`, `false`;
+  - results of core methods, from a table by receiver kind and method name.
+    Num, Bool, Null, String and Range can't be subclassed or reopened, so
+    the method is always the core one. A Num receiver alone fixes the result
+    of an operator: with a wrong argument it raises an error instead of
+    returning. `Range.iteratorValue(_)` returns its argument unchanged;
+  - branches: the falsy side of a jump knows the value is false or null, the
+    other side knows it isn't.
+
+  A slot's facts follow copies: the analysis records which slot a temporary
+  was copied from, so a branch on the temporary also narrows the local
+  (this is what proves the loop variable of `for (i in a..b)` is a Num).
+  Everything else is unknown: parameters, fields, module variables,
+  upvalues, the results of calls the table doesn't cover, and `super` calls.
+  A slot that a closure created in the function captures becomes unknown at
+  every call, since the closure may write it.
+- `wren_aot --dump-types`: one line per instruction with the kinds of its
+  live slots, by local name where the debug info has one (hidden locals as
+  `$seq`, `$iter`).
+- `wren_aot --check-types` (C backend, for testing): before each
+  instruction where a fact can first differ from the one checked before (a
+  label or resume point, a slot just written, a changed kind), the
+  generated code checks the slot's kind with `WREN_AOT_CHECK_KIND` and
+  aborts with the function, offset and kinds if the analysis was wrong.
+  Functions over 4,000 instructions (only in `test/limit`) are left
+  unchecked: the checks make them too big for MSVC.
+- `test/aot/types/` (new): three tests with `// types:` comments stating
+  what must be proven before a line runs, and `util/aot_types.py`, which
+  checks them against `--dump-types`. They also run as normal tests on
+  every runner.
+
+### What the analysis proves
+
+On the benchmarks, the facts 9b and 9c need are there: inside
+`for (i in 0...n)` the loop variable and the hidden iterator are Nums and
+the sequence is a Range on every iteration; `sum = sum + i` with `sum`
+starting at 0 keeps `sum` a Num around the loop; comparisons are Bools.
+What it can't prove, by design: parameters (`n` in `fib`), fields (`_count`
+in `method_call`) and list elements. Those need the guards of 9b to 9e.
+
+### How it was tested
+
+- `util/aot_types.py`: 49 checks, all pass (Windows and Linux).
+- `--check-types` over the whole suite on the C backend: 17,743 checks in
+  the generated code; all 885 tests pass on Windows (MSVC) and Linux (gcc),
+  and every benchmark runs clean. The first run found a real bug: class
+  attributes put `null` and Bools in the constant table, which the analysis
+  had classed as "other object". Five attribute tests aborted; fixed.
+- The same run also found that functions with 256 locals overflowed the
+  analysis's fixed-size buffers; they are now sized per function.
+- Normal builds, unchanged behaviour: 885 of 885 on the interpreter, C and
+  x64 runners, Windows Release and Debug and Linux Release. Coverage is as
+  before plus the new tests: 2,641 functions attached, none rejected, 27
+  interpreter fallbacks.
+- AArch64 (cross-built, run under qemu): 885 of 885 on the C and a64
+  runners.
+
+### Next
+
+9b: slots proven Num between handover points become unboxed doubles in the
+C backend, the Num fast paths drop the checks the facts prove, and values
+are boxed only where native code can hand over.

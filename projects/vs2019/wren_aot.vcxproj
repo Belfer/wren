@@ -261,6 +261,7 @@
     <ClInclude Include="..\..\src\aot\wren_aot_ir.h" />
     <ClInclude Include="..\..\src\aot\wren_aot_layout.h" />
     <ClInclude Include="..\..\src\aot\wren_aot_obj.h" />
+    <ClInclude Include="..\..\src\aot\wren_aot_types.h" />
     <ClInclude Include="..\..\src\aot\wren_aot_x64.h" />
   </ItemGroup>
   <ItemGroup>
@@ -270,6 +271,7 @@
     <ClCompile Include="..\..\src\aot\wren_aot_layout.c" />
     <ClCompile Include="..\..\src\aot\wren_aot_main.c" />
     <ClCompile Include="..\..\src\aot\wren_aot_obj.c" />
+    <ClCompile Include="..\..\src\aot\wren_aot_types.c" />
     <ClCompile Include="..\..\src\aot\wren_aot_x64.c" />
   </ItemGroup>
   <ItemGroup>

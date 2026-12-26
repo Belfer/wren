@@ -303,6 +303,28 @@ int wrenAotCallSite(WrenVM* vm, ObjFiber* fiber, Value* args, int numArgs,
 // behave exactly as they do for interpreted code. The hook can only change
 // while the VM is outside native code (in the host, a foreign method or a
 // callee), so native code checks on entry and after each call.
+// For wren_aot --check-types (testing the type analysis): the kind bits of
+// [value], matching WirKind in src/aot/wren_aot_types.h, and a check that a
+// slot holds one of the kinds in [mask]. A failure prints and aborts.
+static inline int wrenAotKindOf(Value value)
+{
+  if (IS_NUM(value)) return 0x01;
+  if (IS_BOOL(value)) return AS_BOOL(value) ? 0x02 : 0x04;
+  if (IS_NULL(value)) return 0x08;
+  if (IS_STRING(value)) return 0x10;
+  if (IS_RANGE(value)) return 0x20;
+  return 0x40;
+}
+
+void wrenAotKindFail(ObjFn* fn, int offset, int slot, int mask, int kind);
+
+#define WREN_AOT_CHECK_KIND(slot, mask, offset)                                \
+    do                                                                         \
+    {                                                                          \
+      int kind_ = wrenAotKindOf(S[slot]);                                      \
+      if (!(kind_ & (mask))) wrenAotKindFail(fn, (offset), (slot), (mask), kind_); \
+    } while (false)
+
 #define WREN_AOT_DEBUG_CHECK()                                                 \
     do                                                                         \
     {                                                                          \

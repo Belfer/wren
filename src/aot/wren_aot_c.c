@@ -328,7 +328,52 @@ static void emitInst(AotBuffer* out, const WirInst* inst)
   }
 }
 
-void aotEmitC(AotBuffer* out, const char* name, const WirFunction* function)
+// Whether instruction [i] is the first place where the fact about slot [s]
+// can differ from the one checked before: a label or resume point, a slot the
+// previous instruction wrote, or a kind that changed. Elsewhere the slot holds
+// the value already checked, so --check-types can skip it there.
+static bool factMayChange(const WirFunction* function, const WirTypes* types,
+                          int i, int s)
+{
+  const WirInst* inst = &function->insts[i];
+  if (i == 0 || inst->isTarget || inst->isResume) return true;
+
+  const WirInst* prev = &function->insts[i - 1];
+  if (prev->next != inst->offset) return true;
+  if (wirKindOf(types, i - 1, s) != wirKindOf(types, i, s)) return true;
+
+  switch (prev->op)
+  {
+    case WIR_CALL:
+    case WIR_SUPER:
+      return s >= prev->base;
+    case WIR_CONSTRUCT:
+    case WIR_FOREIGN_CONSTRUCT:
+      return s == 0;
+    case WIR_CLASS:
+    case WIR_FOREIGN_CLASS:
+      return s == prev->depth - 2;
+    case WIR_INTERPRET:
+      return true;
+    case WIR_STORE_UPVALUE:
+    case WIR_STORE_MODULE_VAR:
+    case WIR_STORE_FIELD:
+    case WIR_JUMP:
+    case WIR_JUMP_IF_FALSY:
+    case WIR_JUMP_IF_TRUTHY:
+    case WIR_CLOSE_UPVALUE:
+    case WIR_RETURN:
+    case WIR_END_CLASS:
+    case WIR_METHOD:
+    case WIR_NOP:
+      return false;
+    default:
+      return s == prev->dst;
+  }
+}
+
+void aotEmitC(AotBuffer* out, const char* name, const WirFunction* function,
+              const WirTypes* checkTypes)
 {
   aotBufferPrintf(out,
                   "static int %s(WrenVM* vm, ObjFiber* fiber, CallFrame* frame)\n"
@@ -360,6 +405,13 @@ void aotEmitC(AotBuffer* out, const char* name, const WirFunction* function)
     }
     aotBufferPrintf(out, "  // %d: %s (line %d)\n",
                     inst->offset, wirOpcodeName(inst->op), inst->line);
+    for (int s = 0; checkTypes != NULL && s < inst->depth && s < checkTypes->slots; s++)
+    {
+      WirKind kind = wirKindOf(checkTypes, i, s);
+      if (kind == 0 || kind == WIR_KIND_ANY) continue;
+      if (!factMayChange(function, checkTypes, i, s)) continue;
+      aotBufferPrintf(out, "  WREN_AOT_CHECK_KIND(%d, 0x%02x, %d);\n", s, kind, inst->offset);
+    }
     emitInst(out, inst);
   }
 

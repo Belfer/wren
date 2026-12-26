@@ -23,6 +23,7 @@
 #include "wren_aot_buffer.h"
 #include "wren_aot_c.h"
 #include "wren_aot_ir.h"
+#include "wren_aot_types.h"
 #include "wren_aot_obj.h"
 #include "wren_aot_x64.h"
 #include "wren_aot_a64.h"
@@ -35,6 +36,8 @@ typedef struct
   int split;
   bool verbose;
   bool dumpWir;
+  bool dumpTypes;
+  bool checkTypes;
   bool x64;   // --backend x64*: machine code in <output>.obj/.o, glue in <output>.c
   AotX64Target x64Target;
   bool a64;   // --backend a64: AArch64 machine code in <output>.o, glue in <output>.c
@@ -66,6 +69,10 @@ static void usage(void)
     "                    x64-sysv (ELF in <path>.o), x64 for the host's\n"
     "                    convention, or a64 (AArch64 Linux, ELF in <path>.o).\n"
     "  --dump-wir        Print the WIR of every function to stdout.\n"
+    "  --dump-types      Print what the type analysis proves about each\n"
+    "                    instruction's live slots to stdout.\n"
+    "  --check-types     C backend only: check every proven type at run time\n"
+    "                    (aborts on a mismatch). For testing the analysis.\n"
     "  --verbose         Report functions that could not be compiled.\n");
 }
 
@@ -206,6 +213,64 @@ static void dumpWir(const char* path, int index, const WirFunction* function)
   }
 }
 
+// The name of the local in [slot] at [offset], from the debug info, or NULL.
+static const char* localName(ObjFn* fn, int slot, int offset)
+{
+  for (int i = 0; i < fn->debug->numLocals; i++)
+  {
+    const struct FnDebugLocal* local = &fn->debug->locals[i];
+    if (local->slot == slot && local->start <= offset && offset < local->end)
+    {
+      return local->name;
+    }
+  }
+  return NULL;
+}
+
+// One line per reachable instruction: its offset, line and opcode, then every
+// live slot the analysis knows something about, by local name where it has one.
+static void dumpTypes(const char* path, int index, const WirFunction* function,
+                      const WirOptions* wirOptions)
+{
+  printf("-- %s fn %d (%s)\n", path, index,
+         function->fn->debug->name ? function->fn->debug->name : "?");
+  if (function->error != NULL) return;
+
+  WirTypes types;
+  wirInferTypes(function, wirOptions, &types);
+  for (int i = 0; i < function->count; i++)
+  {
+    const WirInst* inst = &function->insts[i];
+    bool reached = false;
+    for (int s = 0; s < inst->depth && s < types.slots; s++)
+    {
+      if (wirKindOf(&types, i, s) != 0) reached = true;
+    }
+    if (!reached && inst->depth > 0) continue;
+
+    printf("  @%-4d line %-4d %-17s |", inst->offset, inst->line,
+           wirOpcodeName(inst->op));
+    for (int s = 0; s < inst->depth && s < types.slots; s++)
+    {
+      WirKind kind = wirKindOf(&types, i, s);
+      if (kind == WIR_KIND_ANY || kind == 0) continue;
+      char name[64];
+      wirKindName(kind, name, sizeof(name));
+      const char* local = localName(function->fn, s, inst->offset);
+      // Hidden locals ("seq ", "iter ") end in a space so code can't name
+      // them; print them as $seq, $iter.
+      if (local != NULL && local[0] != '\0' && local[strlen(local) - 1] == ' ')
+      {
+        printf(" $%.*s=%s", (int)strlen(local) - 1, local, name);
+      }
+      else if (local != NULL) printf(" %s=%s", local, name);
+      else printf(" s%d=%s", s, name);
+    }
+    printf("\n");
+  }
+  wirFreeTypes(&types);
+}
+
 // Compiles the module at [path] and writes its native code and module record
 // to [out]. Returns false if the module doesn't compile.
 static bool compileModule(const Options* options, const char* path,
@@ -255,6 +320,7 @@ static bool compileModule(const Options* options, const char* path,
     WirFunction function;
     wirLower(fns[i], &wirOptions, &function);
     if (options->dumpWir) dumpWir(path, i, &function);
+    if (options->dumpTypes) dumpTypes(path, i, &function, &wirOptions);
 
     totals->functions++;
     if (function.error != NULL)
@@ -291,7 +357,13 @@ static bool compileModule(const Options* options, const char* path,
       }
       else
       {
-        aotEmitC(out, fnName, &function);
+        // The checks roughly double a function's code, which is too much for
+        // C compilers on the few huge functions of test/limit.
+        bool check = options->checkTypes && function.count <= 4000;
+        WirTypes types;
+        if (check) wirInferTypes(&function, &wirOptions, &types);
+        aotEmitC(out, fnName, &function, check ? &types : NULL);
+        if (check) wirFreeTypes(&types);
       }
       if (error != NULL)
       {
@@ -416,6 +488,8 @@ int main(int argc, const char* argv[])
       }
     }
     else if (strcmp(arg, "--dump-wir") == 0) options.dumpWir = true;
+    else if (strcmp(arg, "--dump-types") == 0) options.dumpTypes = true;
+    else if (strcmp(arg, "--check-types") == 0) options.checkTypes = true;
     else if (strcmp(arg, "--verbose") == 0) options.verbose = true;
     else if (strcmp(arg, "--help") == 0 || strcmp(arg, "-h") == 0)
     {

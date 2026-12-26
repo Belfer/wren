@@ -1,3 +1,5 @@
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "wren.h"
@@ -316,6 +318,14 @@ void wrenAotRegister(WrenVM* vm, const WrenAotModule* module)
   (void)vm;
   (void)module;
 #endif
+}
+
+void wrenAotKindFail(ObjFn* fn, int offset, int slot, int mask, int kind)
+{
+  fprintf(stderr, "wren_aot --check-types: %s at offset %d: slot %d has kind "
+          "0x%02x, analysis said 0x%02x\n",
+          fn->debug->name != NULL ? fn->debug->name : "?", offset, slot, kind, mask);
+  abort();
 }
 
 void wrenAotGetStats(WrenVM* vm, WrenAotStats* stats)
