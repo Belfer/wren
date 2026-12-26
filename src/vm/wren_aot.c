@@ -178,6 +178,23 @@ int wrenAotCollectFunctions(ObjFn* fn, ObjFn** out, int capacity)
 
 // Attaching ---------------------------------------------------------------------
 
+// Whether [fn] is a method that only reads or writes one field of `this`.
+static WrenAotAccessor classifyAccessor(ObjFn* fn)
+{
+  const uint8_t* code = fn->code.data;
+  int count = fn->code.count;
+  if (count >= 3 && code[0] == CODE_LOAD_FIELD_THIS && code[2] == CODE_RETURN)
+  {
+    return WREN_AOT_ACCESSOR_GETTER;
+  }
+  if (count >= 4 && code[0] == CODE_LOAD_LOCAL_1 &&
+      code[1] == CODE_STORE_FIELD_THIS && code[3] == CODE_RETURN)
+  {
+    return WREN_AOT_ACCESSOR_SETTER;
+  }
+  return WREN_AOT_ACCESSOR_NONE;
+}
+
 // Walks [fn] and its nested functions in wrenAotCollectFunctions() order.
 // Checks each against [module]'s records, and attaches them when [attach] is
 // true. Returns false on the first mismatch.
@@ -191,6 +208,7 @@ static bool walkModule(ObjFn* fn, const WrenAotModule* module, int* index,
   if (attach)
   {
     fn->aot = record->entry != NULL ? record : NULL;
+    fn->aotAccessor = (uint8_t)classifyAccessor(fn);
   }
   else if (record->entry != NULL && record->shapeHash != wrenAotHashFn(fn))
   {
@@ -278,4 +296,152 @@ void wrenAotGetStats(WrenVM* vm, WrenAotStats* stats)
   (void)vm;
   memset(stats, 0, sizeof(*stats));
 #endif
+}
+
+// Quick helpers -----------------------------------------------------------------
+//
+// Each mirrors a core primitive in wren_core.c for the cases it takes, and
+// returns WREN_AOT_QUICK_MISS for everything else, so the primitive itself
+// handles negative indexes, ranges, wrong types and every error message.
+
+// The index [value] means in a sequence of [count] elements, when it is a
+// whole number in [0, count). Otherwise -1.
+static int64_t plainIndex(Value value, uint32_t count)
+{
+  if (!IS_NUM(value)) return -1;
+  double index = AS_NUM(value);
+  if (!(index >= 0 && index < (double)count)) return -1;
+  uint32_t i = (uint32_t)index;
+  return (double)i == index ? (int64_t)i : -1;
+}
+
+Value wrenAotQuickSubscript(WrenVM* vm, Value* args)
+{
+  if (!IS_OBJ(args[0])) return WREN_AOT_QUICK_MISS;
+
+  if (IS_LIST(args[0]))
+  {
+    ObjList* list = AS_LIST(args[0]);
+    int64_t index = plainIndex(args[1], list->elements.count);
+    if (index < 0) return WREN_AOT_QUICK_MISS;
+    vm->aotStats.quickCalls++;
+    return list->elements.data[index];
+  }
+
+  // Map lookups with a key that is certainly valid (see validateKey in
+  // wren_core.c). wrenMapGet neither allocates nor fails.
+  if (IS_MAP(args[0]) && (IS_NUM(args[1]) || IS_STRING(args[1])))
+  {
+    Value value = wrenMapGet(AS_MAP(args[0]), args[1]);
+    vm->aotStats.quickCalls++;
+    return IS_UNDEFINED(value) ? NULL_VAL : value;
+  }
+
+  return WREN_AOT_QUICK_MISS;
+}
+
+Value wrenAotQuickSubscriptSetter(WrenVM* vm, Value* args)
+{
+  if (!IS_OBJ(args[0]) || !IS_LIST(args[0])) return WREN_AOT_QUICK_MISS;
+  ObjList* list = AS_LIST(args[0]);
+  int64_t index = plainIndex(args[1], list->elements.count);
+  if (index < 0) return WREN_AOT_QUICK_MISS;
+  list->elements.data[index] = args[2];
+  vm->aotStats.quickCalls++;
+  return args[2];
+}
+
+Value wrenAotQuickCount(WrenVM* vm, Value* args)
+{
+  if (!IS_OBJ(args[0])) return WREN_AOT_QUICK_MISS;
+  if (IS_LIST(args[0]))
+  {
+    vm->aotStats.quickCalls++;
+    return NUM_VAL(AS_LIST(args[0])->elements.count);
+  }
+  if (IS_MAP(args[0]))
+  {
+    vm->aotStats.quickCalls++;
+    return NUM_VAL(AS_MAP(args[0])->count);
+  }
+  return WREN_AOT_QUICK_MISS;
+}
+
+Value wrenAotQuickIterate(WrenVM* vm, Value* args)
+{
+  if (!IS_OBJ(args[0])) return WREN_AOT_QUICK_MISS;
+
+  if (IS_LIST(args[0]))
+  {
+    // list_iterate.
+    ObjList* list = AS_LIST(args[0]);
+    if (IS_NULL(args[1]))
+    {
+      vm->aotStats.quickCalls++;
+      return list->elements.count == 0 ? FALSE_VAL : NUM_VAL(0);
+    }
+    if (!IS_NUM(args[1])) return WREN_AOT_QUICK_MISS;
+    double index = AS_NUM(args[1]);
+    if (trunc(index) != index) return WREN_AOT_QUICK_MISS;   // An error.
+    vm->aotStats.quickCalls++;
+    if (index < 0 || index >= list->elements.count - 1) return FALSE_VAL;
+    return NUM_VAL(index + 1);
+  }
+
+  if (IS_RANGE(args[0]))
+  {
+    // range_iterate.
+    ObjRange* range = AS_RANGE(args[0]);
+    if (range->from == range->to && !range->isInclusive)
+    {
+      vm->aotStats.quickCalls++;
+      return FALSE_VAL;
+    }
+    if (IS_NULL(args[1]))
+    {
+      vm->aotStats.quickCalls++;
+      return NUM_VAL(range->from);
+    }
+    if (!IS_NUM(args[1])) return WREN_AOT_QUICK_MISS;   // An error.
+
+    double iterator = AS_NUM(args[1]);
+    vm->aotStats.quickCalls++;
+    if (range->from < range->to)
+    {
+      iterator++;
+      if (iterator > range->to) return FALSE_VAL;
+    }
+    else
+    {
+      iterator--;
+      if (iterator < range->to) return FALSE_VAL;
+    }
+    if (!range->isInclusive && iterator == range->to) return FALSE_VAL;
+    return NUM_VAL(iterator);
+  }
+
+  return WREN_AOT_QUICK_MISS;
+}
+
+Value wrenAotQuickIteratorValue(WrenVM* vm, Value* args)
+{
+  if (!IS_OBJ(args[0])) return WREN_AOT_QUICK_MISS;
+
+  if (IS_LIST(args[0]))
+  {
+    ObjList* list = AS_LIST(args[0]);
+    int64_t index = plainIndex(args[1], list->elements.count);
+    if (index < 0) return WREN_AOT_QUICK_MISS;
+    vm->aotStats.quickCalls++;
+    return list->elements.data[index];
+  }
+
+  if (IS_RANGE(args[0]))
+  {
+    // range_iteratorValue returns the iterator as it is.
+    vm->aotStats.quickCalls++;
+    return args[1];
+  }
+
+  return WREN_AOT_QUICK_MISS;
 }

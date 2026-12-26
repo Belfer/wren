@@ -261,6 +261,44 @@ static WirNumOp classifyNumOp(const WirOptions* options, int symbol, int argc)
   return WIR_NUM_NONE;
 }
 
+// Which quick helper, if any, a call of [symbol] with [argc] slots has.
+static WirQuickOp classifyQuickOp(const WirOptions* options, int symbol,
+                                  int argc)
+{
+  static const struct { const char* name; int argc; WirQuickOp op; } ops[] = {
+    { "[_]", 2, WIR_QUICK_SUBSCRIPT },
+    { "[_]=(_)", 3, WIR_QUICK_SUBSCRIPT_SETTER },
+    { "count", 1, WIR_QUICK_COUNT },
+    { "iterate(_)", 2, WIR_QUICK_ITERATE },
+    { "iteratorValue(_)", 2, WIR_QUICK_ITERATOR_VALUE },
+  };
+
+  if (options->vm == NULL) return WIR_QUICK_NONE;
+  SymbolTable* names = &options->vm->methodNames;
+  if (symbol < 0 || symbol >= names->count) return WIR_QUICK_NONE;
+  const char* name = names->data[symbol]->value;
+
+  for (size_t i = 0; i < sizeof(ops) / sizeof(ops[0]); i++)
+  {
+    if (ops[i].argc == argc && strcmp(ops[i].name, name) == 0) return ops[i].op;
+  }
+  return WIR_QUICK_NONE;
+}
+
+const char* wirQuickHelper(WirQuickOp op)
+{
+  switch (op)
+  {
+    case WIR_QUICK_SUBSCRIPT:        return "wrenAotQuickSubscript";
+    case WIR_QUICK_SUBSCRIPT_SETTER: return "wrenAotQuickSubscriptSetter";
+    case WIR_QUICK_COUNT:            return "wrenAotQuickCount";
+    case WIR_QUICK_ITERATE:          return "wrenAotQuickIterate";
+    case WIR_QUICK_ITERATOR_VALUE:   return "wrenAotQuickIteratorValue";
+    case WIR_QUICK_NONE:             break;
+  }
+  return NULL;
+}
+
 static WirInst* add(WirFunction* f, WirOpcode op)
 {
   if (f->count == f->capacity)
@@ -312,7 +350,11 @@ static bool lower(Analysis* a, const WirOptions* options, WirFunction* f)
       inst->argc = argc;
       inst->operand = offset + 1;
       if (isSuper(op)) inst->index = u16(a, offset + 3);
-      else inst->numOp = classifyNumOp(options, u16(a, offset + 1), argc);
+      else
+      {
+        inst->numOp = classifyNumOp(options, u16(a, offset + 1), argc);
+        inst->quickOp = classifyQuickOp(options, u16(a, offset + 1), argc);
+      }
     }
     else
     {

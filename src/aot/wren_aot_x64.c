@@ -676,6 +676,21 @@ static void emitCall(X64* x, const WirInst* inst)
     if (slow2) patchHere(x, slow2);
   }
 
+  // The quick helper first: it neither allocates nor changes frames, so it
+  // needs no saved ip, synced stack or reload.
+  uint32_t quickDone = 0;
+  if (!fast && inst->op == WIR_CALL && inst->quickOp != WIR_QUICK_NONE)
+  {
+    Arg quickArgs[2] = { VM_ARG, arg(ARG_SLOT_ADDR, inst->base) };
+    callHelper(x, wirQuickHelper(inst->quickOp), quickArgs, 2);
+    movImm(x, RCX, VAL_UNDEFINED);
+    alu(x, 0x39, RAX, RCX);
+    uint32_t miss = jcc(x, CC_E);
+    storeSlot(x, inst->base, RAX);
+    quickDone = jmp(x);
+    patchHere(x, miss);
+  }
+
   saveIp(x, inst->next);
   syncStack(x, inst->depth);
   Arg args[6] = {
@@ -689,6 +704,7 @@ static void emitCall(X64* x, const WirInst* inst)
   debugCheck(x);
 
   if (fast && done) patchHere(x, done);
+  if (quickDone) patchHere(x, quickDone);
 }
 
 static void emitInst(X64* x, const WirInst* inst)
@@ -791,6 +807,29 @@ static void emitInst(X64* x, const WirInst* inst)
 
     case WIR_RETURN:
     {
+      // The common case inline: a frame that is not the fiber's last, with
+      // no open upvalue at or above S. Anything else goes to wrenAotReturn.
+      int stack = x->abi->stack, fiber = x->abi->fiber;
+      load(x, RAX, fiber, OFF_FIBER_OPENUPVALUES);
+      alu(x, 0x85, RAX, RAX);                               // test
+      uint32_t noUpvalues = jcc(x, CC_E);
+      load(x, RAX, RAX, OFF_UPVALUE_VALUE);
+      alu(x, 0x39, RAX, stack);                             // cmp value, S
+      uint32_t slowUpvalue = jcc(x, CC_AE);
+      patchHere(x, noUpvalues);
+      opMem(x, 0, 0, 0x8B, -1, RCX, fiber, -1, OFF_FIBER_NUMFRAMES);
+      cmp32Imm(x, RCX, 2);
+      uint32_t slowLast = jcc(x, CC_L);
+      opReg(x, 0, 0, 0x83, -1, 5, RCX);                     // sub ecx, 1
+      emit8(x, 1);
+      opMem(x, 0, 0, 0x89, -1, RCX, fiber, -1, OFF_FIBER_NUMFRAMES);
+      loadSlot(x, RAX, inst->src);
+      storeSlot(x, 0, RAX);
+      syncStack(x, 1);
+      movImm(x, RAX, WREN_AOT_RETURN);
+      jmpTo(x, x->epilogue);
+      patchHere(x, slowUpvalue);
+      patchHere(x, slowLast);
       Arg args[3] = { VM_ARG, FIBER_ARG, arg(ARG_SLOT, inst->src) };
       callHelper(x, "wrenAotReturn", args, 3);
       jmpTo(x, x->epilogue);

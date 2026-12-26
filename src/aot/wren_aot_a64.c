@@ -253,6 +253,7 @@ static const MemOp STR   = { 0xF9000000u, 0xF8000000u, 0xF8206800u, 8 };
 static const MemOp LDRB  = { 0x39400000u, 0x38400000u, 0x38606800u, 1 };
 static const MemOp LDRH  = { 0x79400000u, 0x78400000u, 0x78606800u, 2 };
 static const MemOp LDRSW = { 0xB9800000u, 0xB8800000u, 0xB8A06800u, 4 };
+static const MemOp STRW  = { 0xB9000000u, 0xB8000000u, 0xB8206800u, 4 };
 
 // rt <-> [rn + offset], for any 32-bit [offset]. rn must not be X17.
 static void mem(A64* a, const MemOp* op, int rt, int rn, int64_t offset)
@@ -342,6 +343,7 @@ static uint32_t bcond(A64* a, int cond)
 // CBZ / CBNZ on a 32-bit register.
 static uint32_t cbz32(A64* a, int rt)  { uint32_t p = here(a); emit(a, 0x34000000u | (uint32_t)rt); return p; }
 static uint32_t cbnz32(A64* a, int rt) { uint32_t p = here(a); emit(a, 0x35000000u | (uint32_t)rt); return p; }
+static uint32_t cbz64(A64* a, int rt)  { uint32_t p = here(a); emit(a, 0xB4000000u | (uint32_t)rt); return p; }
 
 static void bTo(A64* a, uint32_t target) { patchTo(a, b(a), target); }
 static void bcondTo(A64* a, int cond, uint32_t target) { patchTo(a, bcond(a, cond), target); }
@@ -635,6 +637,21 @@ static void emitCall(A64* a, const WirInst* inst)
     if (slow2) patchHere(a, slow2);
   }
 
+  // The quick helper first: it neither allocates nor changes frames, so it
+  // needs no saved ip, synced stack or reload.
+  uint32_t quickDone = 0;
+  if (!fast && inst->op == WIR_CALL && inst->quickOp != WIR_QUICK_NONE)
+  {
+    Arg quickArgs[2] = { VM_ARG, arg(ARG_SLOT_ADDR, inst->base) };
+    callHelper(a, wirQuickHelper(inst->quickOp), quickArgs, 2);
+    movImm(a, X1, VAL_UNDEFINED);
+    cmpReg(a, X0, X1);
+    uint32_t miss = bcond(a, COND_EQ);
+    storeSlot(a, inst->base, X0);
+    quickDone = b(a);
+    patchHere(a, miss);
+  }
+
   saveIp(a, inst->next);
   syncStack(a, inst->depth);
   Arg args[6] = {
@@ -648,6 +665,7 @@ static void emitCall(A64* a, const WirInst* inst)
   debugCheck(a);
 
   if (fast && done) patchHere(a, done);
+  if (quickDone) patchHere(a, quickDone);
 }
 
 static void emitInst(A64* a, const WirInst* inst)
@@ -752,6 +770,26 @@ static void emitInst(A64* a, const WirInst* inst)
 
     case WIR_RETURN:
     {
+      // The common case inline: a frame that is not the fiber's last, with
+      // no open upvalue at or above S. Anything else goes to wrenAotReturn.
+      load(a, X0, FIBER, OFF_FIBER_OPENUPVALUES);
+      uint32_t noUpvalues = cbz64(a, X0);
+      load(a, X0, X0, OFF_UPVALUE_VALUE);
+      cmpReg(a, X0, STACK);
+      uint32_t slowUpvalue = bcond(a, COND_HS);
+      patchHere(a, noUpvalues);
+      mem(a, &LDRSW, X1, FIBER, OFF_FIBER_NUMFRAMES);
+      cmpImm12(a, X1, 2);
+      uint32_t slowLast = bcond(a, COND_LT);
+      addImm(a, X1, X1, -1);
+      mem(a, &STRW, X1, FIBER, OFF_FIBER_NUMFRAMES);
+      loadSlot(a, X0, inst->src);
+      storeSlot(a, 0, X0);
+      syncStack(a, 1);
+      movImm(a, X0, WREN_AOT_RETURN);
+      bTo(a, a->epilogue);
+      patchHere(a, slowUpvalue);
+      patchHere(a, slowLast);
       Arg args[3] = { VM_ARG, FIBER_ARG, arg(ARG_SLOT, inst->src) };
       callHelper(a, "wrenAotReturn", args, 3);
       bTo(a, a->epilogue);

@@ -922,3 +922,130 @@ byte for byte, whether `wren_aot` runs on Windows or on Linux.
 - CI. A GitHub runner could install `qemu-user` and an AArch64 cross
   compiler and run `util/aot_cross_a64.sh`. The workflow has not been run on
   GitHub at all yet, so this waits until it has.
+
+## 17. Milestone 7: status
+
+Milestone 7 is about speed again, this time in the calls that milestone 5
+left alone. The profile (x64 runner, the same sampling profiler) showed
+`wrenAotCall` at 38–42% of the samples on `delta_blue` and `method_call`,
+`wrenAotReturn` at 6–7%, and on `delta_blue` about 10% in validating list
+subscripts (`validateIndex`, `trunc` and friends). Many of those calls were
+to methods that do almost nothing: plain getters and setters, `list[i]`,
+`list.count` and the `iterate` / `iteratorValue` pair behind every `for`
+loop.
+
+### What changed
+
+- **Getters and setters without a frame.** When the VM attaches a module,
+  it classifies each function. A method whose whole body is
+  `LOAD_FIELD_THIS f; RETURN` is a getter. One whose body is
+  `LOAD_LOCAL_1; STORE_FIELD_THIS f; RETURN` is a setter. The kind is kept
+  in `ObjFn.aotAccessor`. `wrenAotCall` does the field access for these
+  in place, with no frame pushed. The field index is read from the
+  method's bytecode at call time, not at attach time, because the VM
+  shifts field indexes when a subclass inherits the method. While the
+  debugger's line hook is on, accessors take the normal path, so the
+  debugger still sees the method's line. This works the same whether the
+  caller is native code or the interpreter handing off through
+  `wrenAotCall`, so it helps every backend.
+- **Quick paths for common primitives.** WIR marks calls to `[_]`,
+  `[_]=(_)`, `count`, `iterate(_)` and `iteratorValue(_)` (`quickOp`).
+  For these, native code first calls a small helper (`wrenAotQuick...`)
+  that handles the common receivers directly:
+  - Lists, for in-range whole-number indexes, negative ones included.
+  - Maps, for subscripts with `Num` and `String` keys, and for `count`.
+  - Ranges, for `iterate` and `iteratorValue`.
+
+  A helper returns `UNDEFINED_VAL` when the case is not one it handles: a
+  fraction, an index out of range, another key type, or another class
+  (including a user class with its own `[_]`). Native code then makes the
+  ordinary call, which also produces every error message. The helpers
+  never push frames, allocate, or run Wren code, so the fast path needs no
+  saved instruction pointer, stack sync or frame reload. The C backend
+  emits the same check in C.
+- **Return inline.** The backends now do the common case of `RETURN`
+  themselves. If the frame is not the fiber's last and no open upvalue
+  sits at or above the frame's first slot, they pop the frame, store the
+  result and return `WREN_AOT_RETURN`. Anything else still goes through
+  `wrenAotReturn`. The layout check in the generated glue now also covers
+  `ObjFiber.openUpvalues` and the value of `WREN_AOT_RETURN`.
+- **Stats.** `WrenAotStats` gains `accessorCalls` and `quickCalls`, printed
+  by the test runner as `accessors=` and `quick=`. On `delta_blue`:
+  2,307,400 accessor calls and 1,334,001 quick calls.
+
+### How it was tested
+
+New tests, run on every runner:
+
+- `test/language/accessor/`: getters and setters on a base class and a
+  subclass with inherited fields, an overriding getter that is not plain,
+  chained setters, accessors in loops, and the same name on classes with
+  different field layouts.
+- `test/core/quick/`:
+  - List subscripts: negative, out of range and fractional indexes, and
+    the setter.
+  - Map subscripts: keys of every value type, missing keys, and a key that
+    is not a value type.
+  - Range iteration: up, down, empty, inclusive and exclusive, and from a
+    fraction.
+  - The iterator protocol called by hand.
+  - Other receivers that must take the normal path: strings, maps in a
+    `for` loop, a user `Sequence`, and a user class with `[_]` and
+    `count`.
+- `test/api/debugger.wren`: a getter and a setter called with the line
+  hook on show up as lines at the callee's depth, the same on all
+  runners.
+
+### Not done, and why
+
+- **Slots in registers.** With accessors, primitives and returns cheaper,
+  the profile is still dominated by calls. On `fib`, the native function
+  takes 55% of the samples and `wrenAotCall` 40%. On `method_call`,
+  `wrenAotCall` takes 51%. Register allocation would only speed up the
+  native part, and only between calls, which in these functions are a few
+  instructions apart (section 15). It stays deferred.
+- **What is left in `wrenAotCall`.** Its samples spread over the whole
+  function, with no hot spot: the class lookup, the method table check, the
+  frame push, the depth counter and the indirect call. Making this cheaper
+  means a different call sequence: native code that checks the receiver's
+  class against the one it last saw and pushes the frame and calls the
+  target itself. That needs writable per-call-site data in all three
+  backends and both object formats, so it is a milestone of its own.
+
+### Results
+
+- Windows (VS 2022) and Linux (gcc 13.3), Release and Debug: 879/879 on
+  the interpreter, the C backend and the x64 backend. AArch64 under qemu
+  (Release): 879/879 on the interpreter, the C backend via clang and the
+  a64 backend.
+- `util/aot_coverage.py`, the same on every backend and system: 2,582
+  functions attached, 0 rejected, 928,689 native entries, 27 intended
+  fallbacks. That is the 18 from before plus 9 from the new debugger test,
+  where the line hook is on.
+- GC stress (Windows): the interpreter and both AOT runners fail the same
+  eight tests as in section 15. The plain interpreter also failed one
+  `test/api` test on one run. That is the VM bug that branch
+  `gc-stress-fix` fixes.
+- Speed on Windows, against the milestone 6 build. Each figure is the
+  benchmark's own `elapsed` time in ms, best of 7, with old and new runs
+  alternating. The machine was busy, so the interpreter row (code
+  unchanged) shows the noise: it moved from 0.94× to 1.47×.
+
+  | benchmark       | interpreter | C, M6 → M7 | x64, M6 → M7 | x64 gain |
+  |-----------------|------------:|-----------:|-------------:|---------:|
+  | `fib`           |         238 |    87 → 82 |      94 → 89 |    1.06× |
+  | `delta_blue`    |         177 |   105 → 77 |     114 → 82 |    1.39× |
+  | `method_call`   |         128 |    86 → 68 |      92 → 70 |    1.31× |
+  | `binary_trees`  |         265 |  230 → 200 |    199 → 189 |    1.05× |
+  | `for`           |         119 |    89 → 57 |      91 → 62 |    1.47× |
+  | `map_numeric`   |        1151 |  1032 → 947 |   1025 → 947 |   1.08× |
+  | `string_equals` |         215 |  125 → 157 |    127 → 117 |    1.09× |
+
+  An earlier run on a quieter machine gave much the same: `delta_blue`
+  1.36×, `method_call` 1.28× and `for` 1.76× on x64. `fib` and
+  `binary_trees` gain little: `fib` makes no accessor or primitive calls,
+  and `binary_trees` spends its time allocating and collecting. The C
+  backend's `string_equals` result is noise. It makes no calls that this
+  milestone changed.
+- Linux timings were not taken. The shared Linux machine was running a
+  kernel build at the time, at a load of about 10.

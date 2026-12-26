@@ -2235,6 +2235,27 @@ int wrenAotCall(WrenVM* vm, ObjFiber* fiber, Value* args, int numArgs,
       // hottest path between native functions.
       ObjClosure* closure = (ObjClosure*)method->as.closure;
       ObjFn* fn = closure->fn;
+
+      // A plain getter or setter: do the field access here, with no frame.
+      // Not while the debugger's line hook is on, which would see the
+      // method's line.
+      if (fn->aotAccessor != WREN_AOT_ACCESSOR_NONE && !vm->debugLineHook)
+      {
+        ObjInstance* instance = AS_INSTANCE(args[0]);
+        if (fn->aotAccessor == WREN_AOT_ACCESSOR_GETTER)
+        {
+          args[0] = instance->fields[fn->code.data[1]];
+        }
+        else
+        {
+          instance->fields[fn->code.data[2]] = args[1];
+          args[0] = args[1];
+        }
+        fiber->stackTop -= numArgs - 1;
+        vm->aotStats.accessorCalls++;
+        return WREN_AOT_CONTINUE;
+      }
+
       if (fiber->numFrames >= fiber->frameCapacity ||
           fiber->stackCapacity < (int)(fiber->stackTop - fiber->stack) + fn->maxSlots)
       {

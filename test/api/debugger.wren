@@ -44,6 +44,20 @@ class Debugger {
     }
     return b
   }
+
+  static accessors() {
+    var p = Point.new(1)
+    p.x = 5
+    return p.x
+  }
+}
+
+// AOT does plain getters and setters without a frame, except while the line
+// hook is on, when they must show up like any other method.
+class Point {
+  construct new(x) { _x = x }
+  x { _x }
+  x=(value) { _x = value }
 }
 
 // What the host prints, in order. The line numbers above are part of the test.
@@ -99,6 +113,18 @@ class Debugger {
 // expect: line 45 depth 2
 // expect: result success
 // expect: returned 8
+// expect: line 49 depth 2
+// expect: line 58 depth 3
+// expect: line 58 depth 4
+// expect: line 58 depth 3
+// expect: line 50 depth 2
+// expect: line 60 depth 3
+// expect: line 50 depth 2
+// expect: line 51 depth 2
+// expect: line 59 depth 3
+// expect: line 51 depth 2
+// expect: result success
+// expect: returned 5
 // expect: error hook: boom
 // expect: suspended in fail() at offset 10: message=boom
 // expect: result runtime error

@@ -280,6 +280,10 @@ typedef struct
   // Native code for this function, attached when its module matched a
   // registered AOT module. NULL when the function runs interpreted.
   const struct sWrenAotFunction* aot;
+
+  // A WrenAotAccessor: whether the method is a plain field getter or setter,
+  // which wrenAotCall does without a frame. Set when the module attaches.
+  uint8_t aotAccessor;
 #endif
 } ObjFn;
 

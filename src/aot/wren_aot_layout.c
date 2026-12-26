@@ -30,6 +30,7 @@ void aotWriteLayoutCheck(AotBuffer* out, const char* platform,
     "    offsetof(CallFrame, stackStart) == %u && sizeof(CallFrame) == %u &&\n"
     "    offsetof(ObjFiber, stackTop) == %u && offsetof(ObjFiber, frames) == %u &&\n"
     "    offsetof(ObjFiber, numFrames) == %u && offsetof(ObjFiber, error) == %u &&\n"
+    "    offsetof(ObjFiber, openUpvalues) == %u &&\n"
     "    sizeof(((ObjFiber*)0)->numFrames) == 4 && sizeof(((WrenVM*)0)->debugLineHook) == 1 &&\n"
     "    offsetof(ObjClosure, fn) == %u && offsetof(ObjClosure, upvalues) == %u &&\n"
     "    offsetof(ObjFn, code) + offsetof(ByteBuffer, data) == %u &&\n"
@@ -40,14 +41,16 @@ void aotWriteLayoutCheck(AotBuffer* out, const char* platform,
     "    offsetof(WrenVM, debugLineHook) == %u && offsetof(WrenVM, lastModule) == %u &&\n"
     "    (uint64_t)NULL_VAL == 0x%016llxULL && (uint64_t)FALSE_VAL == 0x%016llxULL &&\n"
     "    (uint64_t)TRUE_VAL == 0x%016llxULL && (uint64_t)QNAN == 0x%016llxULL &&\n"
-    "    (uint64_t)SIGN_BIT == 0x%016llxULL &&\n"
-    "    WREN_AOT_CONTINUE == %d && WREN_AOT_ERROR == %d && WREN_AOT_INTERPRET == %d\n"
+    "    (uint64_t)SIGN_BIT == 0x%016llxULL && (uint64_t)UNDEFINED_VAL == 0x%016llxULL &&\n"
+    "    WREN_AOT_CONTINUE == %d && WREN_AOT_ERROR == %d && WREN_AOT_INTERPRET == %d &&\n"
+    "    WREN_AOT_RETURN == %d\n"
     "  ) ? 1 : -1];\n\n",
     table,
     (unsigned)OFF_FRAME_IP, (unsigned)OFF_FRAME_CLOSURE,
     (unsigned)OFF_FRAME_STACKSTART, (unsigned)SIZE_FRAME,
     (unsigned)OFF_FIBER_STACKTOP, (unsigned)OFF_FIBER_FRAMES,
     (unsigned)OFF_FIBER_NUMFRAMES, (unsigned)OFF_FIBER_ERROR,
+    (unsigned)OFF_FIBER_OPENUPVALUES,
     (unsigned)OFF_CLOSURE_FN, (unsigned)OFF_CLOSURE_UPVALUES,
     (unsigned)OFF_FN_CODE, (unsigned)OFF_FN_CONSTANTS, (unsigned)OFF_FN_MODULE,
     (unsigned)OFF_MODULE_VARIABLES, (unsigned)OFF_UPVALUE_VALUE,
@@ -55,8 +58,8 @@ void aotWriteLayoutCheck(AotBuffer* out, const char* platform,
     (unsigned)OFF_VM_LASTMODULE,
     (unsigned long long)VAL_NULL, (unsigned long long)VAL_FALSE,
     (unsigned long long)VAL_TRUE, (unsigned long long)VAL_QNAN,
-    (unsigned long long)VAL_SIGN,
-    WREN_AOT_CONTINUE, WREN_AOT_ERROR, WREN_AOT_INTERPRET);
+    (unsigned long long)VAL_SIGN, (unsigned long long)VAL_UNDEFINED,
+    WREN_AOT_CONTINUE, WREN_AOT_ERROR, WREN_AOT_INTERPRET, WREN_AOT_RETURN);
 }
 
 #else // !WREN_NAN_TAGGING

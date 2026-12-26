@@ -175,9 +175,26 @@ static void emitInst(AotBuffer* out, const WirInst* inst)
       break;
 
     case WIR_CALL:
-      if (inst->numOp != WIR_NUM_NONE) emitNumFastPath(out, inst);
+      if (inst->numOp != WIR_NUM_NONE)
+      {
+        emitNumFastPath(out, inst);
+      }
+      else if (inst->quickOp != WIR_QUICK_NONE)
+      {
+        // The quick helper first; the call only if it misses.
+        aotBufferPrintf(out,
+                        "  {\n"
+                        "  Value quick_ = %s(vm, S + %d);\n"
+                        "  if (!IS_UNDEFINED(quick_)) S[%d] = quick_;\n"
+                        "  else\n",
+                        wirQuickHelper(inst->quickOp), inst->base, inst->base);
+      }
       aotBufferPrintf(out, "  WREN_AOT_CALL(%d, %d, %d, %d, %d, NULL);\n",
                       inst->next, d, inst->base, inst->argc, inst->operand);
+      if (inst->numOp == WIR_NUM_NONE && inst->quickOp != WIR_QUICK_NONE)
+      {
+        aotBufferPrintf(out, "  }\n");
+      }
       break;
 
     case WIR_SUPER:
@@ -192,8 +209,7 @@ static void emitInst(AotBuffer* out, const WirInst* inst)
       break;
 
     case WIR_RETURN:
-      aotBufferPrintf(out, "  return wrenAotReturn(vm, fiber, S[%d]);\n",
-                      inst->src);
+      aotBufferPrintf(out, "  WREN_AOT_RETURN_VALUE(S[%d]);\n", inst->src);
       break;
 
     case WIR_CONSTRUCT:

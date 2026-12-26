@@ -18,6 +18,7 @@
 #define OFF_FIBER_FRAMES      offsetof(ObjFiber, frames)
 #define OFF_FIBER_NUMFRAMES   offsetof(ObjFiber, numFrames)
 #define OFF_FIBER_ERROR       offsetof(ObjFiber, error)
+#define OFF_FIBER_OPENUPVALUES offsetof(ObjFiber, openUpvalues)
 #define OFF_CLOSURE_FN        offsetof(ObjClosure, fn)
 #define OFF_CLOSURE_UPVALUES  offsetof(ObjClosure, upvalues)
 #define OFF_FN_CODE           (offsetof(ObjFn, code) + offsetof(ByteBuffer, data))
@@ -35,6 +36,7 @@
   #define VAL_TRUE   ((uint64_t)TRUE_VAL)
   #define VAL_QNAN   ((uint64_t)QNAN)
   #define VAL_SIGN   ((uint64_t)SIGN_BIT)
+  #define VAL_UNDEFINED ((uint64_t)UNDEFINED_VAL)
   #define OBJ_MASK   (~(uint64_t)(SIGN_BIT | QNAN))
 #endif
 

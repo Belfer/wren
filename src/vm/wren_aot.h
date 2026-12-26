@@ -104,6 +104,31 @@ int wrenAotCall(WrenVM* vm, ObjFiber* fiber, Value* args, int numArgs,
 // Returns [result] from the top frame of [fiber].
 int wrenAotReturn(WrenVM* vm, ObjFiber* fiber, Value result);
 
+// ObjFn.aotAccessor: a method whose whole body reads or writes one field of
+// `this`. wrenAotCall does those without pushing a frame. The field index is
+// read from the bytecode at the call, because binding the method into a
+// subclass adjusts it after the module attached.
+typedef enum
+{
+  WREN_AOT_ACCESSOR_NONE,
+  WREN_AOT_ACCESSOR_GETTER,   // CODE_LOAD_FIELD_THIS f, CODE_RETURN
+  WREN_AOT_ACCESSOR_SETTER    // CODE_LOAD_LOCAL_1, CODE_STORE_FIELD_THIS f, CODE_RETURN
+} WrenAotAccessor;
+
+// Quick helpers: core primitives native code can run without the call
+// protocol, because in the cases they take they never allocate, report an
+// error or change frames. Each looks at the receiver and arguments in
+// args[0..] and returns the method's result, or WREN_AOT_QUICK_MISS when the
+// case isn't one it takes (another class, an index it would have to
+// validate). Native code then makes the normal call, which handles it.
+#define WREN_AOT_QUICK_MISS UNDEFINED_VAL
+
+Value wrenAotQuickSubscript(WrenVM* vm, Value* args);       // [_]: List, Map
+Value wrenAotQuickSubscriptSetter(WrenVM* vm, Value* args); // [_]=(_): List
+Value wrenAotQuickCount(WrenVM* vm, Value* args);           // count: List, Map
+Value wrenAotQuickIterate(WrenVM* vm, Value* args);         // iterate(_): List, Range
+Value wrenAotQuickIteratorValue(WrenVM* vm, Value* args);   // iteratorValue(_): List, Range
+
 // Makes a closure for [function] in [*slot], capturing upvalues as described
 // by the CODE_CLOSURE operands at [upvalueOperands].
 void wrenAotMakeClosure(WrenVM* vm, ObjFiber* fiber, CallFrame* frame,
@@ -167,6 +192,23 @@ Value wrenAotGetModuleVariable(WrenVM* vm, ObjModule* module, Value name);
       if (aotStatus_ != WREN_AOT_CONTINUE) return aotStatus_;                  \
       WREN_AOT_RELOAD();                                                       \
       WREN_AOT_DEBUG_CHECK();                                                  \
+    } while (false)
+
+// The common case of a return inline: a frame that is not the fiber's last,
+// with no open upvalue at or above S. Anything else goes to wrenAotReturn.
+#define WREN_AOT_RETURN_VALUE(result)                                          \
+    do                                                                         \
+    {                                                                          \
+      Value aotResult_ = (result);                                             \
+      if ((fiber->openUpvalues == NULL || fiber->openUpvalues->value < S) &&   \
+          fiber->numFrames > 1)                                                \
+      {                                                                        \
+        fiber->numFrames--;                                                    \
+        S[0] = aotResult_;                                                     \
+        fiber->stackTop = S + 1;                                               \
+        return WREN_AOT_RETURN;                                                \
+      }                                                                        \
+      return wrenAotReturn(vm, fiber, aotResult_);                             \
     } while (false)
 
 #define WREN_AOT_CHECK_ERROR()                                                 \

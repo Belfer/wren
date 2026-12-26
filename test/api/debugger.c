@@ -131,6 +131,13 @@ int debuggerRunTests(WrenVM* vm)
   if (wrenGetSlotCount(vm) > 0) printf("returned %g\n", wrenGetSlotDouble(vm, 0));
   wrenDebugSetLineHook(vm, false);
 
+  WrenHandle* accessors = wrenMakeCallHandle(vm, "accessors()");
+  wrenDebugSetLineHook(vm, true);
+  callAndResume(vm, debuggerClass, accessors, 0);
+  if (wrenGetSlotCount(vm) > 0) printf("returned %g\n", wrenGetSlotDouble(vm, 0));
+  wrenDebugSetLineHook(vm, false);
+  wrenReleaseHandle(vm, accessors);
+
   wrenDebugSetErrorHook(vm, true);
   WrenInterpretResult result = callAndResume(vm, debuggerClass, fail, 0);
 

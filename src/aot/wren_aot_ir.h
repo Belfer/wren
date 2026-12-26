@@ -84,12 +84,27 @@ typedef enum
   WIR_NUM_NEG, WIR_NUM_NOT
 } WirNumOp;
 
+// Calls with a quick helper (see WREN_AOT_QUICK_MISS in wren_aot.h): native
+// code calls the helper first, and makes the normal call only if it misses.
+// The helper checks the receiver's class, so any receiver is safe.
+typedef enum
+{
+  WIR_QUICK_NONE,
+  WIR_QUICK_SUBSCRIPT,          // [_]
+  WIR_QUICK_SUBSCRIPT_SETTER,   // [_]=(_)
+  WIR_QUICK_COUNT,              // count
+  WIR_QUICK_ITERATE,            // iterate(_)
+  WIR_QUICK_ITERATOR_VALUE      // iteratorValue(_)
+} WirQuickOp;
+
 typedef struct
 {
   WirOpcode op;
 
   // For WIR_CALL: the Num operator it calls, if any.
   WirNumOp numOp;
+  // For WIR_CALL: the quick helper to try first, if any.
+  WirQuickOp quickOp;
 
   // The bytecode instruction this came from, and the one after it.
   int offset;
@@ -148,5 +163,8 @@ void wirLower(ObjFn* fn, const WirOptions* options, WirFunction* result);
 void wirFree(WirFunction* function);
 
 const char* wirOpcodeName(WirOpcode op);
+
+// The run-time function for a quick helper, or NULL for WIR_QUICK_NONE.
+const char* wirQuickHelper(WirQuickOp op);
 
 #endif
