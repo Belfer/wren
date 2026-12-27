@@ -1923,3 +1923,31 @@ frame) most likely goes to engine calls, allocation and dynamic dispatch on
 objects. The
 benchmark-shaped wins (arithmetic, recursion, string compares, counted
 loops) barely show up there.
+
+### Where Gilded Sin's script time goes
+
+A profile on the Linux machine (main-thread CPU sampled every 0.25 ms, with
+Gauntlet's built-in sampler; one `--bench 20` run each, about 830 frames
+including the level loads) shows why the game doesn't move:
+
+| main-thread CPU inside Wren calls, whole run | interpreter | C |
+|----------------------------------------------|------------:|--:|
+| render-pipeline draw bindings (software GL)  |     3981 ms | 4170 ms |
+| other engine bindings                        |      315 ms |  313 ms |
+| Wren's own code                              |      175 ms |  195 ms |
+
+- Wren's own code is about 0.2 ms a frame. Everything else under "Scripts"
+  is engine work the scripts call. Even with Wren's own time at zero the
+  game would save about 0.2 ms a frame.
+- The profile is flat. The hottest Wren function takes 3 ms of the whole
+  run, spread over about 2,500 functions. No single thing to optimize.
+- In C, Wren's own time splits into 85 ms of native code plus about 27 ms
+  of call machinery. The biggest piece is `wrenAotCallFill`: all 1.1 million
+  calls into engine (foreign) methods miss the call cache, which only holds
+  closures and primitives. The interpreter's `runInterpreter` alone was
+  105 ms, so the native code wins a little and the misses give it back.
+- About 20 ms goes to `wrenSymbolTableFind`/`Ensure` in both builds.
+  Gauntlet's `Script::SetClass` calls `wrenGetVariable` (a string allocation
+  plus a linear search of the module's variables) each time a binding
+  returns a foreign object, though the class handle is already cached. That
+  is a Gauntlet-side fix, for both builds.
