@@ -139,6 +139,7 @@ Value wrenAotQuickSubscriptSetter(WrenVM* vm, Value* args); // [_]=(_): List
 Value wrenAotQuickCount(WrenVM* vm, Value* args);           // count: List, Map
 Value wrenAotQuickIterate(WrenVM* vm, Value* args);         // iterate(_): List, Range
 Value wrenAotQuickIteratorValue(WrenVM* vm, Value* args);   // iteratorValue(_): List, Range
+Value wrenAotQuickNot(WrenVM* vm, Value* args);             // !: Bool, Null, Num
 
 // Makes a closure for [function] in [*slot], capturing upvalues as described
 // by the CODE_CLOSURE operands at [upvalueOperands].
@@ -314,6 +315,29 @@ static inline bool wrenAotIsSelfMethod(WrenVM* vm, Value receiver, int symbol,
   if (symbol >= classObj->methods.count) return false;
   Method* method = &classObj->methods.data[symbol];
   return method->type == METHOD_BLOCK && method->as.closure->fn == fn;
+}
+
+// Guarded inlining (milestone 9e): an inline call that reached something the
+// inline code doesn't do pushes the callee's frame as it is at that point
+// (bytecode offset [ipOffset], [depth] slots in use from [stackStart]) and
+// runs it from there. The caller has already saved its own ip and boxed its
+// slots, as for any call. Returns WREN_AOT_CONTINUE if the callee returned to
+// the caller (the result is in stackStart[0]), or the status to return.
+static inline int wrenAotInlineBail(WrenVM* vm, ObjFiber* fiber,
+                                    ObjClosure* closure, Value* stackStart,
+                                    int ipOffset, int depth)
+{
+  CallFrame* frame = &fiber->frames[fiber->numFrames++];
+  frame->stackStart = stackStart;
+  frame->closure = closure;
+  frame->ip = closure->fn->code.data + ipOffset;
+  fiber->stackTop = stackStart + depth;
+  vm->aotStats.inlineBails++;
+  if (vm->aotDirectDepth >= WREN_AOT_MAX_DIRECT_DEPTH) return WREN_AOT_FRAME;
+  vm->aotDirectDepth++;
+  int status = closure->fn->aot->entry(vm, fiber, frame);
+  vm->aotDirectDepth--;
+  return status == WREN_AOT_RETURN ? WREN_AOT_CONTINUE : status;
 }
 
 #define WREN_AOT_CHECK_ERROR()                                                 \

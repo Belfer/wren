@@ -41,6 +41,7 @@ typedef struct
   bool checkTypes;
   bool noUnbox;
   bool noVariants;
+  bool noInline;
   bool x64;   // --backend x64*: machine code in <output>.obj/.o, glue in <output>.c
   AotX64Target x64Target;
   bool a64;   // --backend a64: AArch64 machine code in <output>.o, glue in <output>.c
@@ -81,6 +82,8 @@ static void usage(void)
     "                    for proven Nums). For comparing.\n"
     "  --no-variants     C backend only: no unboxed variants of numeric\n"
     "                    functions. For comparing.\n"
+    "  --no-inline       C backend only: no guarded inlining of small methods.\n"
+    "                    For comparing.\n"
     "  --verbose         Report functions that could not be compiled.\n");
 }
 
@@ -323,10 +326,48 @@ static bool compileModule(const Options* options, const char* path,
       (unsigned long long*)calloc(count, sizeof(unsigned long long));
 
   aotBufferPrintf(out, "// %s\n\n", path);
+
+  // Every function is lowered first, so a call site can inline another
+  // function of the module (C backend, milestone 9e).
+  WirFunction* lowered = (WirFunction*)calloc(count, sizeof(WirFunction));
+  char (*cNames)[128] = malloc(sizeof(*cNames) * (count > 0 ? count : 1));
+  const char** entryNames = (const char**)calloc(count, sizeof(char*));
+  bool* inlinable = (bool*)calloc(count, sizeof(bool));
+  bool cBackend = !options->x64 && !options->a64;
   for (int i = 0; i < count; i++)
   {
-    WirFunction function;
-    wirLower(fns[i], &wirOptions, &function);
+    wirLower(fns[i], &wirOptions, &lowered[i]);
+    snprintf(cNames[i], sizeof(cNames[i]), "%s_m%d_f%d", options->table,
+             moduleIndex, i);
+    if (lowered[i].error == NULL)
+    {
+      entryNames[i] = cNames[i];
+      inlinable[i] = cBackend && !options->noInline &&
+                     wirInlinable(&lowered[i]) == NULL;
+    }
+  }
+  AotCModule cModule;
+  cModule.vm = vm;
+  cModule.functions = lowered;
+  cModule.names = entryNames;
+  cModule.inlinable = inlinable;
+  cModule.count = count;
+
+  // Prototypes, so any function can name any other's entry.
+  if (cBackend)
+  {
+    for (int i = 0; i < count; i++)
+    {
+      if (entryNames[i] == NULL) continue;
+      aotBufferPrintf(out, "static int %s(WrenVM* vm, ObjFiber* fiber, CallFrame* frame);\n",
+                      entryNames[i]);
+    }
+    aotBufferPrintf(out, "\n");
+  }
+
+  for (int i = 0; i < count; i++)
+  {
+    WirFunction function = lowered[i];
     if (options->dumpWir) dumpWir(path, i, &function);
     if (options->dumpTypes) dumpTypes(path, i, &function, &wirOptions);
 
@@ -371,6 +412,8 @@ static bool compileModule(const Options* options, const char* path,
         AotCOptions cOptions;
         cOptions.checkTypes = options->checkTypes;
         cOptions.unbox = !options->noUnbox;
+        cOptions.module = options->noInline ? NULL : &cModule;
+        cOptions.self = i;
         bool typed = (cOptions.checkTypes || cOptions.unbox) &&
                      function.count <= 4000;
         WirTypes types;
@@ -405,8 +448,12 @@ static bool compileModule(const Options* options, const char* path,
         hashes[i] = wrenAotHashFn(fns[i]);
       }
     }
-    wirFree(&function);
   }
+  for (int i = 0; i < count; i++) wirFree(&lowered[i]);
+  free(lowered);
+  free(cNames);
+  free(entryNames);
+  free(inlinable);
 
   aotBufferPrintf(out, "static const WrenAotFunction %s_m%d_fns[] = {\n",
                   options->table, moduleIndex);
@@ -516,6 +563,7 @@ int main(int argc, const char* argv[])
     else if (strcmp(arg, "--check-types") == 0) options.checkTypes = true;
     else if (strcmp(arg, "--no-unbox") == 0) options.noUnbox = true;
     else if (strcmp(arg, "--no-variants") == 0) options.noVariants = true;
+    else if (strcmp(arg, "--no-inline") == 0) options.noInline = true;
     else if (strcmp(arg, "--verbose") == 0) options.verbose = true;
     else if (strcmp(arg, "--help") == 0 || strcmp(arg, "-h") == 0)
     {

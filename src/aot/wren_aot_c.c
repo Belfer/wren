@@ -1,6 +1,7 @@
 #include <math.h>
 
 #include "wren_aot_c.h"
+#include "wren_vm.h"
 
 // Each WIR op becomes a few lines of C using the WREN_AOT_* building blocks in
 // wren_aot.h, which match what the interpreter does for the same instruction.
@@ -49,6 +50,8 @@ typedef struct
 
   // Set by an instruction whose code never reaches the next one.
   bool ends;
+
+  const AotCOptions* options;
 } Emitter;
 
 static WirKind kindAt(const Emitter* e, int index, int slot)
@@ -442,6 +445,241 @@ static void emitConditionalJump(Emitter* e, int index)
   aotBufferPrintf(e->out, "  }\n");
 }
 
+// Guarded inlining (milestone 9e) ---------------------------------------------
+
+#define MAX_INLINE_CANDIDATES 2
+
+static const char* calledName(const Emitter* e, const WirInst* inst)
+{
+  const AotCModule* module = e->options->module;
+  if (module == NULL || module->vm == NULL) return NULL;
+  const uint8_t* code = e->function->fn->code.data;
+  int symbol = (code[inst->operand] << 8) | code[inst->operand + 1];
+  if (symbol < 0 || symbol >= module->vm->methodNames.count) return NULL;
+  return module->vm->methodNames.data[symbol]->value;
+}
+
+// Whether instruction [index] of this function is a place an inline copy of
+// it can bail to: then it needs an entry of its own in the IP switch, so the
+// frame carries on natively from there.
+static bool isBailEntry(const Emitter* e, int index)
+{
+  const AotCModule* module = e->options->module;
+  if (module == NULL || !module->inlinable[e->options->self]) return false;
+  WirOpcode op = e->function->insts[index].op;
+  return op == WIR_CALL || op == WIR_SUPER;
+}
+
+// The code at a bail point of an inline body: push the callee's frame as it is
+// before callee instruction [inst] and run it from there.
+static void emitInlineBail(Emitter* e, const WirInst* call, const WirInst* inst,
+                           const char* indent)
+{
+  aotBufferPrintf(e->out,
+                  "%s{\n"
+                  "%s  int st_;\n"
+                  "%s  WREN_AOT_SAVE(%d);\n"
+                  "%s  st_ = wrenAotInlineBail(vm, fiber, icl_, IV, %d, %d);\n"
+                  "%s  if (st_ != WREN_AOT_CONTINUE) return st_;\n"
+                  "%s  WREN_AOT_RELOAD();\n"
+                  "%s  WREN_AOT_DEBUG_CHECK();\n"
+                  "%s  goto IA%d;\n"
+                  "%s}\n",
+                  indent, indent, indent, call->next, indent, inst->offset,
+                  inst->depth, indent, indent, indent, indent, call->offset,
+                  indent);
+}
+
+// The body of [callee] inline, for the call [call]. The callee's slots are IV
+// (the caller's slots from the call's base), its bytecode IC and constants IK.
+// Everything is boxed: the body is short, and the C compiler keeps what it
+// can in registers.
+static void emitInlineBody(Emitter* e, const WirInst* call,
+                           const WirFunction* callee, int candidate)
+{
+  AotBuffer* out = e->out;
+  for (int i = 0; i < callee->count; i++)
+  {
+    const WirInst* inst = &callee->insts[i];
+    if (inst->isTarget)
+    {
+      aotBufferPrintf(out, "      I%d_%d_%d:;\n", call->offset, candidate, inst->offset);
+    }
+    switch (inst->op)
+    {
+      case WIR_CONSTANT:
+        aotBufferPrintf(out, "      IV[%d] = IK[%d];\n", inst->dst, inst->index);
+        break;
+      case WIR_NULL:
+        aotBufferPrintf(out, "      IV[%d] = NULL_VAL;\n", inst->dst);
+        break;
+      case WIR_FALSE:
+        aotBufferPrintf(out, "      IV[%d] = FALSE_VAL;\n", inst->dst);
+        break;
+      case WIR_TRUE:
+        aotBufferPrintf(out, "      IV[%d] = TRUE_VAL;\n", inst->dst);
+        break;
+      case WIR_MOVE:
+        aotBufferPrintf(out, "      IV[%d] = IV[%d];\n", inst->dst, inst->src);
+        break;
+      case WIR_LOAD_FIELD:
+        aotBufferPrintf(out, "      IV[%d] = AS_INSTANCE(IV[0])->fields[IC[%d]];\n",
+                        inst->dst, inst->operand);
+        break;
+      case WIR_STORE_FIELD:
+        aotBufferPrintf(out, "      AS_INSTANCE(IV[0])->fields[IC[%d]] = IV[%d];\n",
+                        inst->operand, inst->src);
+        break;
+      case WIR_LOAD_MODULE_VAR:
+        aotBufferPrintf(out,
+                        "      IV[%d] = WREN_AOT_MODVARS()[(IC[%d] << 8) | IC[%d]];\n",
+                        inst->dst, inst->operand, inst->operand + 1);
+        break;
+      case WIR_STORE_MODULE_VAR:
+        aotBufferPrintf(out,
+                        "      WREN_AOT_MODVARS()[(IC[%d] << 8) | IC[%d]] = IV[%d];\n",
+                        inst->operand, inst->operand + 1, inst->src);
+        break;
+      case WIR_JUMP:
+        aotBufferPrintf(out, "      goto I%d_%d_%d;\n", call->offset, candidate, inst->target);
+        break;
+      case WIR_JUMP_IF_FALSY:
+      case WIR_JUMP_IF_TRUTHY:
+        aotBufferPrintf(out, "      if (%swrenIsFalsyValue(IV[%d])) goto I%d_%d_%d;\n",
+                        inst->op == WIR_JUMP_IF_FALSY ? "" : "!", inst->src,
+                        call->offset, candidate, inst->target);
+        break;
+      case WIR_CALL:
+        if (inst->numOp != WIR_NUM_NONE)
+        {
+          int b = inst->base;
+          const char* condition = numCondition(inst->numOp);
+          if (inst->argc == 2)
+          {
+            aotBufferPrintf(out,
+                            "      if (IS_NUM(IV[%d]) && IS_NUM(IV[%d]))\n"
+                            "      {\n"
+                            "        double x = AS_NUM(IV[%d]), y = AS_NUM(IV[%d]);\n",
+                            b, b + 1, b, b + 1);
+          }
+          else
+          {
+            aotBufferPrintf(out,
+                            "      if (IS_NUM(IV[%d]))\n"
+                            "      {\n"
+                            "        double x = AS_NUM(IV[%d]);\n", b, b);
+          }
+          if (inst->fusedBranch)
+          {
+            const WirInst* jump = inst + 1;
+            aotBufferPrintf(out,
+                            "        if (%s(%s)) goto I%d_%d_%d;\n"
+                            "        goto I%d_%d_%d;\n",
+                            jump->op == WIR_JUMP_IF_FALSY ? "!" : "", condition,
+                            call->offset, candidate, jump->target,
+                            call->offset, candidate, inst[2].offset);
+          }
+          else if (condition != NULL)
+          {
+            aotBufferPrintf(out, "        IV[%d] = BOOL_VAL(%s);\n", b, condition);
+          }
+          else
+          {
+            aotBufferPrintf(out, "        IV[%d] = NUM_VAL(%s);\n", b,
+                            numExpression(inst->numOp));
+          }
+          aotBufferPrintf(out, "      }\n      else\n");
+          emitInlineBail(e, call, inst, "      ");
+        }
+        else if (inst->quickOp != WIR_QUICK_NONE)
+        {
+          aotBufferPrintf(out,
+                          "      {\n"
+                          "        Value q_ = %s(vm, IV + %d);\n"
+                          "        if (!IS_UNDEFINED(q_)) IV[%d] = q_;\n"
+                          "        else\n",
+                          wirQuickHelper(inst->quickOp), inst->base, inst->base);
+          emitInlineBail(e, call, inst, "        ");
+          aotBufferPrintf(out, "      }\n");
+        }
+        else
+        {
+          emitInlineBail(e, call, inst, "      ");
+        }
+        break;
+      case WIR_SUPER:
+        emitInlineBail(e, call, inst, "      ");
+        break;
+      case WIR_RETURN:
+        aotBufferPrintf(out, "      S[%d] = IV[%d];\n      goto IA%d;\n",
+                        call->base, inst->src, call->offset);
+        break;
+      case WIR_NOP:
+        break;
+      default:
+        // wirInlinable lets nothing else through.
+        aotBufferPrintf(out, "      #error \"inline: unexpected instruction\"\n");
+        break;
+    }
+  }
+}
+
+// Before the generic call [call]: if the call site's cache holds one of the
+// module's inlinable methods with this name, run its body here. Returns
+// whether it wrote anything (then the call needs the IA label after it).
+static bool emitInlineCandidates(Emitter* e, const WirInst* call)
+{
+  const AotCModule* module = e->options->module;
+  if (module == NULL || !call->useCache) return false;
+  if (call->numOp != WIR_NUM_NONE || call->quickOp != WIR_QUICK_NONE) return false;
+  const char* name = calledName(e, call);
+  if (name == NULL) return false;
+
+  int candidates[MAX_INLINE_CANDIDATES];
+  int count = 0;
+  for (int j = 0; j < module->count && count < MAX_INLINE_CANDIDATES; j++)
+  {
+    if (j == e->options->self || !module->inlinable[j] || module->names[j] == NULL) continue;
+    const ObjFn* fn = module->functions[j].fn;
+    if (fn->debug == NULL || fn->debug->name == NULL) continue;
+    if (strcmp(fn->debug->name, name) != 0) continue;
+    candidates[count++] = j;
+  }
+  if (count == 0) return false;
+
+  int b = call->base;
+  aotBufferPrintf(e->out,
+                  "  {\n"
+                  "    WrenAotCallCache* ic_ = &fn->aotCache[%d];\n"
+                  "    if (IS_OBJ(S[%d]) && AS_OBJ(S[%d])->classObj == ic_->classObj &&\n"
+                  "        ic_->closure != NULL && ic_->closure->fn->aot != NULL &&\n"
+                  "        !vm->debugLineHook &&\n"
+                  "        fiber->numFrames < fiber->frameCapacity &&\n"
+                  "        fiber->stackCapacity >= (int)(S + %d - fiber->stack) +\n"
+                  "                                ic_->closure->fn->maxSlots)\n"
+                  "    {\n"
+                  "      ObjClosure* icl_ = ic_->closure;\n"
+                  "      WrenAotEntryFn ie_ = icl_->fn->aot->entry;\n"
+                  "      const uint8_t* IC = icl_->fn->code.data;\n"
+                  "      Value* IK = icl_->fn->constants.data;\n"
+                  "      Value* IV = S + %d;\n"
+                  "      (void)IC; (void)IK;\n",
+                  call->site, b, b, b, b);
+  for (int c = 0; c < count; c++)
+  {
+    int j = candidates[c];
+    aotBufferPrintf(e->out,
+                    "      %sif (ie_ == %s)\n"
+                    "      {\n"
+                    "      vm->aotStats.inlineCalls++;\n",
+                    c > 0 ? "else " : "", module->names[j]);
+    emitInlineBody(e, call, &module->functions[j], c);
+    aotBufferPrintf(e->out, "      }\n");
+  }
+  aotBufferPrintf(e->out, "    }\n  }\n");
+  return true;
+}
+
 static void emitInst(Emitter* e, int index)
 {
   const WirInst* inst = &e->function->insts[index];
@@ -527,6 +765,14 @@ static void emitInst(Emitter* e, int index)
         break;
       }
       boxAll(e, d, "  ");
+      if (inst->quickOp == WIR_QUICK_NOT)
+      {
+        // The common case inline: C can't inline the helper.
+        aotBufferPrintf(out,
+                        "  if (IS_BOOL(S[%d])) S[%d] = BOOL_VAL(!AS_BOOL(S[%d]));\n"
+                        "  else\n",
+                        inst->base, inst->base, inst->base);
+      }
       if (inst->quickOp != WIR_QUICK_NONE)
       {
         // The quick helper first; the call only if it misses.
@@ -537,8 +783,10 @@ static void emitInst(Emitter* e, int index)
                         "  else\n",
                         wirQuickHelper(inst->quickOp), inst->base, inst->base);
       }
+      bool inlined = inst->quickOp == WIR_QUICK_NONE && emitInlineCandidates(e, inst);
       emitCallMacro(e, inst, "  ");
       if (inst->quickOp != WIR_QUICK_NONE) aotBufferPrintf(out, "  }\n");
+      if (inlined) aotBufferPrintf(out, "IA%d:;\n", inst->offset);
       wrote(e, inst->base, false);
       break;
 
@@ -936,6 +1184,7 @@ void aotEmitC(AotBuffer* out, const char* name, const WirFunction* function,
   e.check = types != NULL && options->checkTypes;
   e.unbox = types != NULL && options->unbox;
   e.slots = types != NULL ? types->slots : 0;
+  e.options = options;
 
   int n = e.slots > 0 ? e.slots : 1;
   bool* states = (bool*)calloc((size_t)n * 6, sizeof(bool));
@@ -985,7 +1234,7 @@ void aotEmitC(AotBuffer* out, const char* name, const WirFunction* function,
   for (int i = 0; i < function->count; i++)
   {
     const WirInst* inst = &function->insts[i];
-    if (!inst->isResume) continue;
+    if (!inst->isResume && !isBailEntry(&e, i)) continue;
     aotBufferPrintf(out, "    case %d:\n", inst->offset);
     if (inst->offset == 0 && variant != NULL && variant->ok)
     {
@@ -1011,7 +1260,7 @@ void aotEmitC(AotBuffer* out, const char* name, const WirFunction* function,
   for (int i = 0; i < function->count; i++)
   {
     const WirInst* inst = &function->insts[i];
-    if (inst->isTarget || inst->isResume)
+    if (inst->isTarget || inst->isResume || isBailEntry(&e, i))
     {
       aotBufferPrintf(out, "L%d:;\n", inst->offset);
       resetState(&e, i);

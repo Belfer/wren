@@ -1739,3 +1739,118 @@ Great Hall 0.74 vs 0.79, Crypt 0.89 vs 0.92, Bone Sanctum 0.84 vs 1.08,
 The Breach 0.95 vs 0.88. Run-to-run spread is 0.1 to 0.6 ms, so there is no
 measurable change, as on 26 December with the x64 backend: Wren's own work
 is about 0.14 ms of a frame, and the rest is calls into the engine.
+
+
+## 24. Milestone 9e, first step: guarded inlining with frames made on demand
+
+### What it does
+
+At a call site that goes through the call cache, when the module defines a
+small method with the called name, the C backend writes that method's body
+inline, behind a guard on what the cache holds:
+
+```c
+WrenAotCallCache* ic_ = &fn->aotCache[site];
+if (IS_OBJ(S[b]) && AS_OBJ(S[b])->classObj == ic_->classObj &&
+    ic_->closure != NULL && ic_->closure->fn->aot != NULL &&
+    !vm->debugLineHook && <room for one more frame and its slots>)
+{
+  ObjClosure* icl_ = ic_->closure;
+  WrenAotEntryFn ie_ = icl_->fn->aot->entry;
+  const uint8_t* IC = icl_->fn->code.data;   // the callee's bytecode
+  Value* IK = icl_->fn->constants.data;      // and constants
+  Value* IV = S + b;                         // its slots: where its frame would be
+  if (ie_ == Toggle_activate) { ...body of Toggle.activate... }
+  else if (ie_ == NthToggle_activate) { ...body of NthToggle.activate... }
+}
+WREN_AOT_CALL_CACHED(...);                   // the generic call
+IA150:;                                      // where an inline return goes
+```
+
+- The cache fills on the first call, as in milestone 8, so the guard is
+  "this receiver's class is the one the site saw, and that class's method is
+  this compiled function". Identity of the native entry pointer is the
+  check: it names exactly one function body.
+- Inlinable (`wirInlinable`): methods of up to 32 WIR instructions with no
+  backward jumps, using only their own slots, fields of `this`, module
+  variables, Num operators, quick helpers, and calls. Up to two candidates
+  per call site (a base class and a subclass, as in `method_call`).
+- And only methods with at least one path to a `return` that reaches no
+  call: on a path with a call the frame gets made anyway, at a slightly
+  higher cost than a plain call. The first version inlined those too;
+  in Gilded Sin half of all inline calls then bailed, many of them methods
+  that call into the engine straight away. With the rule, a third bail, and
+  `delta_blue`'s bails went from 201,462 to 318 with no loss of speed.
+- The body runs on the callee's slots (`IV`, at the call's base), reads
+  field indices and constants from the callee's own bytecode, as the generic
+  code does, and its `return` writes the caller's result slot.
+- **Bail points.** Anything the inline code doesn't do itself (a call that
+  isn't a Num operator or a quick helper that hits, `super`, an operand of
+  the wrong type) pushes the callee's frame there, at that instruction, with
+  the stack as it is, and runs the callee's native entry from that offset
+  (`wrenAotInlineBail`). Inlinable functions get an IP-switch entry at each
+  of their calls for this. The callee then carries on exactly as if it had
+  been called normally. Nothing is undone and nothing runs twice: field
+  stores made before the bail stay made, an error raised at the bail point
+  comes from the callee's own frame and line, a fiber can yield from it,
+  and the debugger sees a normal frame. The caller boxes its slots before
+  the inline code, as for any call.
+- No new state is visible outside: no allocation or GC can happen in inline
+  code (anything that allocates is a call, so a bail point), and the line
+  hook can't turn on in it (no host code runs).
+- `!` on Bool, Null and Num is now a quick helper (`wrenAotQuickNot`), on
+  every backend, and inline in C for Bools: `activate` flips a Bool field
+  with it.
+- `WrenAotStats` counts `inlineCalls` and `inlineBails`.
+  `wren_aot --no-inline` turns inlining off.
+
+### How it was tested
+
+- New tests in `test/aot/inline/`, each run through one call site often
+  enough for the cache to be warm, with `WREN_AOT_STATS` checked to show the
+  inline code and its bail points actually ran: an error raised by an
+  operator inside an inlined method (the trace must show the method's line
+  and frame), field changes followed by a call (made once, kept), a method
+  that yields its fiber partway, one call site seeing a class, a subclass
+  that overrides, an unrelated class with the same method name and a Num,
+  and inline module variable stores with `!`.
+- 899 of 899 on the interpreter, C and x64 runners: Windows Release and
+  Debug, Linux Release. The `--check-types` build: 899 of 899, every
+  benchmark clean.
+- GC stress (Windows): the eight known failures plus `deep_recursion`
+  timing out (about 4 seconds under stress on every runner, the interpreter
+  included; it passes on its own).
+- AArch64 (cross-built, run under qemu): 899 of 899 on the C and a64
+  runners.
+
+### Speed
+
+Idle Linux machine, best of 5, ms. "9d" is the same build with
+`--no-inline`.
+
+| benchmark       | interpreter | C, 9d | C, 9e | x64 |
+|-----------------|------------:|------:|------:|----:|
+| `fib`           |         245 |    10 |    11 |  75 |
+| `delta_blue`    |         145 |    64 |    53 |  67 |
+| `method_call`   |         120 |    53 |    35 |  55 |
+| `binary_trees`  |         242 |   153 |   151 | 153 |
+| `for`           |          94 |    40 |    41 |  38 |
+| `string_equals` |         234 |   143 |   141 | 139 |
+
+`method_call` is 3.4× the interpreter (1.9× in milestone 8) and
+`delta_blue` 2.7× (2.2×). Part of the 9d column's `method_call` gain over
+section 23 is the quick `!`, which both builds have. The compute-six
+geometric mean on C is now about 3.2× (goal 4×).
+
+Gilded Sin (C backend; 1,424 inlined call sites in its 45 modules; binary
+22.5 to 22.9 MB, the generated C 10.6 to 12.0 MB): about 177,000 inline
+calls per `--bench 10` run, a third of them bailing. Best of 3 alternating
+runs, "Scripts" ms per frame, interpreter vs C: Great Hall 0.70 vs 0.75,
+Crypt 0.94 vs 0.96, Bone Sanctum 0.95 vs 0.97, The Breach 0.91 vs 0.94.
+Each difference is inside the noise, but the AOT build has come out a
+little behind in nearly every area of every run since 26 December (x64,
+9d, 9e), so it may really be about 3% slower on this game's script time.
+The likely cost is the ~1,200 calls per frame into engine (foreign)
+methods, which miss the call cache and pay for an attempted fill each
+time. That is worth measuring and fixing on its own: a site that keeps
+missing could stop trying.

@@ -401,6 +401,8 @@ typedef struct
   unsigned long long quickCalls;           // core primitives done by a quick helper
   unsigned long long cachedCalls;          // calls run through a call site cache hit
   unsigned long long variantCalls;         // calls run by an unboxed variant
+  unsigned long long inlineCalls;          // calls run inline at the call site
+  unsigned long long inlineBails;          // inline calls that pushed the frame part way
 } WrenAotStats;
 
 WREN_API void wrenAotRegister(WrenVM* vm, const WrenAotModule* module);

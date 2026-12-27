@@ -94,7 +94,8 @@ typedef enum
   WIR_QUICK_SUBSCRIPT_SETTER,   // [_]=(_)
   WIR_QUICK_COUNT,              // count
   WIR_QUICK_ITERATE,            // iterate(_)
-  WIR_QUICK_ITERATOR_VALUE      // iteratorValue(_)
+  WIR_QUICK_ITERATOR_VALUE,     // iteratorValue(_)
+  WIR_QUICK_NOT                 // !
 } WirQuickOp;
 
 typedef struct

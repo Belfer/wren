@@ -271,6 +271,7 @@ static WirQuickOp classifyQuickOp(const WirOptions* options, int symbol,
     { "count", 1, WIR_QUICK_COUNT },
     { "iterate(_)", 2, WIR_QUICK_ITERATE },
     { "iteratorValue(_)", 2, WIR_QUICK_ITERATOR_VALUE },
+    { "!", 1, WIR_QUICK_NOT },
   };
 
   if (options->vm == NULL) return WIR_QUICK_NONE;
@@ -294,6 +295,7 @@ const char* wirQuickHelper(WirQuickOp op)
     case WIR_QUICK_COUNT:            return "wrenAotQuickCount";
     case WIR_QUICK_ITERATE:          return "wrenAotQuickIterate";
     case WIR_QUICK_ITERATOR_VALUE:   return "wrenAotQuickIteratorValue";
+    case WIR_QUICK_NOT:              return "wrenAotQuickNot";
     case WIR_QUICK_NONE:             break;
   }
   return NULL;

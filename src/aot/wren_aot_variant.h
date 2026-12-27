@@ -43,4 +43,19 @@ void wirFindVariant(const WirFunction* function, const WirOptions* options,
                     WirVariant* result);
 void wirFreeVariant(WirVariant* variant);
 
+// Guarded inlining (milestone 9e, doc/aot/DESIGN.md section 24).
+//
+// A small method can run inline at a call site whose cache holds it: on the
+// caller's stack, from the callee's slots at the call's base, with no frame.
+// Anything the inline code doesn't do (a call, an operand of the wrong type)
+// is a bail point: the callee's frame is pushed there, at that instruction,
+// and the VM carries on with it as if the call had been made normally. So
+// nothing is undone, and errors and the debugger see the frame as usual.
+//
+// Whether [function] can be inlined: short, no backward jumps, and only
+// instructions that work on its own slots, `this`'s fields and its module's
+// variables, plus calls (which bail). Returns NULL if so, or the reason.
+#define WIR_MAX_INLINE_INSTS 32
+const char* wirInlinable(const WirFunction* function);
+
 #endif

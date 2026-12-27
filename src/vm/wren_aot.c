@@ -485,3 +485,27 @@ Value wrenAotQuickIteratorValue(WrenVM* vm, Value* args)
 
   return WREN_AOT_QUICK_MISS;
 }
+
+// Bool's `!` flips it; Null's gives true; Num has Object's, which gives false.
+// None of the three can be subclassed or reopened. Anything else may define
+// its own `!`.
+Value wrenAotQuickNot(WrenVM* vm, Value* args)
+{
+  Value value = args[0];
+  if (IS_BOOL(value))
+  {
+    vm->aotStats.quickCalls++;
+    return BOOL_VAL(!AS_BOOL(value));
+  }
+  if (IS_NULL(value))
+  {
+    vm->aotStats.quickCalls++;
+    return TRUE_VAL;
+  }
+  if (IS_NUM(value))
+  {
+    vm->aotStats.quickCalls++;
+    return FALSE_VAL;
+  }
+  return WREN_AOT_QUICK_MISS;
+}

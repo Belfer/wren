@@ -315,3 +315,70 @@ void wirFreeVariant(WirVariant* variant)
   variant->reason = reason;
   variant->arity = arity;
 }
+
+const char* wirInlinable(const WirFunction* f)
+{
+  if (f->error != NULL || f->count == 0) return "not compiled";
+  if (f->count > WIR_MAX_INLINE_INSTS) return "too long";
+
+  // Methods only: the module body is "(script)", and block functions and
+  // constructor initializers have names with spaces.
+  const char* name = f->fn->debug != NULL ? f->fn->debug->name : NULL;
+  if (name == NULL || name[0] == '(' || strchr(name, ' ') != NULL) return "not a method";
+
+  for (int i = 0; i < f->count; i++)
+  {
+    const WirInst* inst = &f->insts[i];
+    switch (inst->op)
+    {
+      case WIR_CONSTANT: case WIR_NULL: case WIR_FALSE: case WIR_TRUE:
+      case WIR_MOVE: case WIR_LOAD_MODULE_VAR: case WIR_STORE_MODULE_VAR:
+      case WIR_CALL: case WIR_SUPER: case WIR_RETURN: case WIR_NOP:
+        break;
+      case WIR_LOAD_FIELD:
+      case WIR_STORE_FIELD:
+        if (inst->base != 0) return "field of another object";
+        break;
+      case WIR_JUMP:
+      case WIR_JUMP_IF_FALSY:
+      case WIR_JUMP_IF_TRUTHY:
+        if (inst->target <= inst->offset) return "loop";
+        break;
+      default:
+        return "instruction inlining can't do";
+    }
+  }
+
+  // Inlining only pays if some path returns without reaching a call: a call
+  // is a bail point, where the frame gets made after all. Forward jumps only,
+  // so one pass in order finds every instruction reachable without one.
+  bool* reached = (bool*)calloc(f->count, sizeof(bool));
+  reached[0] = true;
+  bool returns = false;
+  for (int i = 0; i < f->count && !returns; i++)
+  {
+    if (!reached[i]) continue;
+    const WirInst* inst = &f->insts[i];
+    bool bails = inst->op == WIR_SUPER ||
+                 (inst->op == WIR_CALL && inst->numOp == WIR_NUM_NONE &&
+                  inst->quickOp == WIR_QUICK_NONE);
+    if (bails) continue;
+    if (inst->op == WIR_RETURN) { returns = true; break; }
+    if (inst->op == WIR_JUMP || inst->op == WIR_JUMP_IF_FALSY ||
+        inst->op == WIR_JUMP_IF_TRUTHY)
+    {
+      for (int j = i + 1; j < f->count; j++)
+      {
+        if (f->insts[j].offset == inst->target) { reached[j] = true; break; }
+      }
+    }
+    if (inst->op != WIR_JUMP && i + 1 < f->count &&
+        f->insts[i + 1].offset == inst->next)
+    {
+      reached[i + 1] = true;
+    }
+  }
+  free(reached);
+  if (!returns) return "every path makes a call";
+  return NULL;
+}
