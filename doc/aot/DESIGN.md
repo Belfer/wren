@@ -1854,3 +1854,72 @@ The likely cost is the ~1,200 calls per frame into engine (foreign)
 methods, which miss the call cache and pay for an attempted fill each
 time. That is worth measuring and fixing on its own: a site that keeps
 missing could stop trying.
+
+## 25. Milestone 9, next step: equality and loops in C
+
+Two small changes to the C backend, aimed at the two compute benchmarks the
+earlier steps left alone.
+
+### What it does
+
+- `==` and `!=` on Strings, Bools, Null and Ranges run inline. Only Object
+  and Num define these operators in the core, and none of those four classes
+  can be subclassed or reopened, so for them the answer is always
+  `wrenValuesEqual`. When the analysis knows the receiver is one of the four
+  (a string constant, say), there is no test and no call at all. When it
+  doesn't know, a runtime test for the four comes after the Num path and
+  before the call. A fused branch (`if (a == b)`) jumps on the result
+  directly.
+- The List and Range quick helpers (`[_]`, `[_]=(_)`, `count`, `iterate(_)`,
+  `iteratorValue(_)`) now have their bodies in `wren_aot.h` as inline
+  functions. C code calls those, so the compiler folds them into the loop
+  around them. The machine-code backends still call the out-of-line versions,
+  which forward to the same bodies.
+- `iteratorValue(_)` on a receiver the analysis knows is a Range is a move:
+  Range's method returns the iterator unchanged. With the iterator already a
+  double, a `for (i in a..b)` loop variable stays unboxed.
+
+No new runtime state, statistics or flags.
+
+### How it was tested
+
+- New test `test/aot/equality/kinds.wren`: every pair from a list of
+  Strings, Bools, Null, Ranges, Nums and instances with their own `==` and
+  `!=`, through `==`, `!=` and both fused-branch forms, checked against each
+  other, plus comparisons on known kinds.
+- 900 of 900 on the interpreter, C and x64 runners: Windows Release and
+  Debug, Linux Release. The `--check-types` build: 900 of 900, every
+  benchmark clean.
+- AArch64 (cross-built, run under qemu): 900 of 900 on the C and a64
+  runners.
+
+### Speed
+
+Idle Linux machine, best of 5, ms.
+
+| benchmark       | interpreter | C, 9e | C, now | x64 |
+|-----------------|------------:|------:|-------:|----:|
+| `fib`           |         246 |    11 |     12 |  77 |
+| `delta_blue`    |         149 |    54 |     54 |  66 |
+| `method_call`   |         122 |    36 |     35 |  52 |
+| `binary_trees`  |         259 |   156 |    155 | 161 |
+| `for`           |          95 |    41 |     33 |  39 |
+| `string_equals` |         238 |   145 |     40 | 141 |
+| `map_numeric`   |        1219 |  1037 |    938 |1033 |
+| `map_string`    |         117 |    93 |     94 |  97 |
+
+`string_equals` is now 5.9× the interpreter (1.6×) and `for` 2.9× (2.3×).
+In `for`, the list-building half is bound by the `add` call. A plain
+counted loop (`for (i in 0...10000000) s = s + i` in a function) takes
+64 ms against the interpreter's 336 (Windows). The compute-six geometric
+mean on C is about 4.2×, past the milestone's 4× goal. x64 is still at the
+milestone 8 level (about 2.2×) until these steps are ported (9f).
+
+Gilded Sin (C backend, regenerated; still 8 variants): best of 3 alternating
+runs, "Scripts" ms per frame, interpreter vs C: Great Hall 0.75 vs 0.78,
+Crypt 0.93 vs 1.02, Bone Sanctum 0.95 vs 0.95, The Breach 0.89 vs 0.90.
+No gain, as with 9d and 9e. The game's script time (under 1 ms of each
+frame) most likely goes to engine calls, allocation and dynamic dispatch on
+objects. The
+benchmark-shaped wins (arithmetic, recursion, string compares, counted
+loops) barely show up there.

@@ -247,6 +247,21 @@ static const char* numCondition(WirNumOp op)
   }
 }
 
+// The quick helper C code calls: for List and Range, the inline version in
+// wren_aot.h, which the C compiler can fold into the loop around it.
+static const char* quickHelperC(WirQuickOp op)
+{
+  switch (op)
+  {
+    case WIR_QUICK_SUBSCRIPT:        return "wrenAotQuickSubscriptInline";
+    case WIR_QUICK_SUBSCRIPT_SETTER: return "wrenAotQuickSubscriptSetterInline";
+    case WIR_QUICK_COUNT:            return "wrenAotQuickCountInline";
+    case WIR_QUICK_ITERATE:          return "wrenAotQuickIterateInline";
+    case WIR_QUICK_ITERATOR_VALUE:   return "wrenAotQuickIteratorValueInline";
+    default:                         return wirQuickHelper(op);
+  }
+}
+
 static void emitCallMacro(Emitter* e, const WirInst* inst, const char* indent)
 {
   if (inst->useCache)
@@ -261,6 +276,46 @@ static void emitCallMacro(Emitter* e, const WirInst* inst, const char* indent)
                     indent, inst->next, inst->depth, inst->base, inst->argc,
                     inst->operand);
   }
+}
+
+// Kinds whose class takes == and != from Object, which compares with
+// wrenValuesEqual. Core classes can't be subclassed or reopened, so these never
+// change.
+#define EQUALITY_KINDS ((WirKind)(WIR_KIND_BOOL | WIR_KIND_NULL | \
+                                  WIR_KIND_STRING | WIR_KIND_RANGE))
+
+static bool isEqualityOp(WirNumOp op)
+{
+  return op == WIR_NUM_EQ || op == WIR_NUM_NE;
+}
+
+// The body of == or != through wrenValuesEqual: a fused branch jumps, otherwise
+// the receiver slot gets the Bool.
+static void emitValuesEqual(Emitter* e, int index, const char* indent)
+{
+  const WirInst* inst = &e->function->insts[index];
+  int receiver = inst->base;
+  char a[32], b[32];
+  valueOf(e, receiver, a, sizeof(a));
+  valueOf(e, receiver + 1, b, sizeof(b));
+  bool negate = inst->numOp == WIR_NUM_NE;
+  if (inst->fusedBranch)
+  {
+    const WirInst* jump = inst + 1;
+    // Jump when the comparison is false (JUMP_IF_FALSY) or true.
+    bool jumpWhenEqual = (jump->op == WIR_JUMP_IF_FALSY) == negate;
+    char inner[16];
+    snprintf(inner, sizeof(inner), "%s  ", indent);
+    aotBufferPrintf(e->out, "%sif (%swrenValuesEqual(%s, %s))\n%s{\n",
+                    indent, jumpWhenEqual ? "" : "!", a, b, indent);
+    emitGoto(e, jump->target, inner);
+    aotBufferPrintf(e->out, "%s}\n", indent);
+    emitGoto(e, inst[2].offset, indent);
+    return;
+  }
+  aotBufferPrintf(e->out, "%sS[%d] = BOOL_VAL(%swrenValuesEqual(%s, %s));\n",
+                  indent, receiver, negate ? "!" : "", a, b);
+  wrote(e, receiver, false);
 }
 
 // A call to a Num operator: the operator inline when the operands are Nums,
@@ -278,6 +333,23 @@ static void emitNumCall(Emitter* e, int index)
   bool knownArgument = !binary || knownNum(e, index, argument) ||
                        (inst->knownNum & 2);
   bool total = knownReceiver && knownArgument;
+
+  // == and != on a receiver that is never a Num: no Num path at all.
+  WirKind receiverKind = kindAt(e, index, receiver);
+  if (isEqualityOp(inst->numOp) && e->types != NULL && receiverKind != 0 &&
+      (receiverKind & ~EQUALITY_KINDS) == 0)
+  {
+    aotBufferPrintf(e->out, "  {\n");
+    emitValuesEqual(e, index, "    ");
+    aotBufferPrintf(e->out, "  }\n");
+    e->ends = inst->fusedBranch;
+    return;
+  }
+  // Otherwise, when the receiver isn't known to be a Num, those classes get a
+  // path of their own before the call.
+  bool equalityPath = isEqualityOp(inst->numOp) && !knownReceiver &&
+                      (e->types == NULL || receiverKind == 0 ||
+                       (receiverKind & EQUALITY_KINDS) != 0);
 
   char test[96] = "";
   if (!knownReceiver)
@@ -346,9 +418,30 @@ static void emitNumCall(Emitter* e, int index)
     return;
   }
 
-  // The slow path: a real call, so everything is boxed first.
   saveState(e, e->fastS, e->fastN);
   loadState(e, e->savedS, e->savedN);
+
+  if (equalityPath)
+  {
+    aotBufferPrintf(e->out,
+                    "  else if (IS_STRING(S[%d]) || IS_BOOL(S[%d]) || "
+                    "IS_NULL(S[%d]) || IS_RANGE(S[%d]))\n  {\n",
+                    receiver, receiver, receiver, receiver);
+    emitValuesEqual(e, index, "    ");
+    aotBufferPrintf(e->out, "  }\n");
+    if (fallsThrough)
+    {
+      // Fold this path's state into the fast path's.
+      for (int s = 0; s < e->slots; s++)
+      {
+        e->fastS[s] = e->fastS[s] && e->validS[s];
+        e->fastN[s] = e->fastN[s] && e->validN[s];
+      }
+    }
+    loadState(e, e->savedS, e->savedN);
+  }
+
+  // The slow path: a real call, so everything is boxed first.
   aotBufferPrintf(e->out, "  else\n  {\n");
   boxAll(e, inst->depth, "    ");
   emitCallMacro(e, inst, "    ");
@@ -598,7 +691,7 @@ static void emitInlineBody(Emitter* e, const WirInst* call,
                           "        Value q_ = %s(vm, IV + %d);\n"
                           "        if (!IS_UNDEFINED(q_)) IV[%d] = q_;\n"
                           "        else\n",
-                          wirQuickHelper(inst->quickOp), inst->base, inst->base);
+                          quickHelperC(inst->quickOp), inst->base, inst->base);
           emitInlineBail(e, call, inst, "        ");
           aotBufferPrintf(out, "      }\n");
         }
@@ -764,6 +857,26 @@ static void emitInst(Emitter* e, int index)
         emitNumCall(e, index);
         break;
       }
+      if (inst->quickOp == WIR_QUICK_ITERATOR_VALUE &&
+          kindAt(e, index, inst->base) == WIR_KIND_RANGE)
+      {
+        // A Range's iteratorValue(_) is the iterator itself.
+        int b = inst->base;
+        if (e->unbox && b + 1 < e->slots && e->validN[b + 1] &&
+            wantUnboxed(e, index, b))
+        {
+          aotBufferPrintf(out, "  N%d = N%d;\n", b, b + 1);
+          wrote(e, b, true);
+        }
+        else
+        {
+          char value[32];
+          aotBufferPrintf(out, "  S[%d] = %s;\n", b,
+                          valueOf(e, b + 1, value, sizeof(value)));
+          wrote(e, b, false);
+        }
+        break;
+      }
       boxAll(e, d, "  ");
       if (inst->quickOp == WIR_QUICK_NOT)
       {
@@ -781,7 +894,7 @@ static void emitInst(Emitter* e, int index)
                         "  Value quick_ = %s(vm, S + %d);\n"
                         "  if (!IS_UNDEFINED(quick_)) S[%d] = quick_;\n"
                         "  else\n",
-                        wirQuickHelper(inst->quickOp), inst->base, inst->base);
+                        quickHelperC(inst->quickOp), inst->base, inst->base);
       }
       bool inlined = inst->quickOp == WIR_QUICK_NONE && emitInlineCandidates(e, inst);
       emitCallMacro(e, inst, "  ");
