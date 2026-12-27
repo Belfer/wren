@@ -1,40 +1,235 @@
+#include <math.h>
+
 #include "wren_aot_c.h"
 
 // Each WIR op becomes a few lines of C using the WREN_AOT_* building blocks in
 // wren_aot.h, which match what the interpreter does for the same instruction.
+//
+// Unboxed Nums (milestone 9b, doc/aot/DESIGN.md section 22). A slot the type
+// analysis proves is a Num, and that no closure captures, is kept in a C
+// double, N<slot>, while the code runs between handover points. The emitter
+// tracks, for every slot, which copies are current: the boxed value in S[slot],
+// the double, or both. The rules:
+//
+// - Before each instruction, a slot that is unboxable there has its double
+//   current; any other live slot has S current. Edges convert as needed (the
+//   conversion code goes on the edge: before a goto, or between instructions).
+// - At labels and resume points nothing more is assumed, so every edge into
+//   one agrees. A resume point entered through the IP switch unboxes from S,
+//   which holds the value because the interpreter ran the same bytecode (the
+//   facts are proofs).
+// - Before anything that can hand over (a call that isn't done inline, an
+//   allocation, the interpreter), every live slot is boxed, so the GC, the
+//   debugger and the interpreter see the stack exactly as they always have.
+//   A call can only change slots from its base up, so the doubles below the
+//   base stay current after it.
 
-// The C expression each Num operator computes from x (the receiver) and y
-// (the argument), matching the core primitive.
+typedef struct
+{
+  AotBuffer* out;
+  const WirFunction* function;
+  // NULL: no unboxing and no checks (the plain M8 code).
+  const WirTypes* types;
+  bool check;
+  bool unbox;
+
+  // Which copies of each slot are current; [slots] entries each.
+  int slots;
+  bool* validS;
+  bool* validN;
+  // Saved states for branches.
+  bool* savedS;
+  bool* savedN;
+  bool* fastS;
+  bool* fastN;
+
+  // The instruction index for each bytecode offset, or -1.
+  int* indexOf;
+  int codeLength;
+
+  // Set by an instruction whose code never reaches the next one.
+  bool ends;
+} Emitter;
+
+static WirKind kindAt(const Emitter* e, int index, int slot)
+{
+  if (e->types == NULL || slot >= e->types->slots) return WIR_KIND_ANY;
+  return wirKindOf(e->types, index, slot);
+}
+
+// Whether [slot] lives in its double before instruction [index].
+static bool unboxable(const Emitter* e, int index, int slot)
+{
+  return e->unbox && slot < e->types->slots &&
+         wirKindOf(e->types, index, slot) == WIR_KIND_NUM &&
+         !e->types->captured[slot];
+}
+
+static bool knownNum(const Emitter* e, int index, int slot)
+{
+  return kindAt(e, index, slot) == WIR_KIND_NUM;
+}
+
+// The instruction that [index] falls through to, or -1.
+static int successor(const Emitter* e, int index)
+{
+  const WirInst* inst = &e->function->insts[index];
+  if (index + 1 >= e->function->count) return -1;
+  if (e->function->insts[index + 1].offset != inst->next) return -1;
+  return index + 1;
+}
+
+static int indexOfOffset(const Emitter* e, int offset)
+{
+  if (offset < 0 || offset >= e->codeLength) return -1;
+  return e->indexOf[offset];
+}
+
+// Whether the result written to [slot] by instruction [index] should go in the
+// double, because the next instruction wants it there.
+static bool wantUnboxed(const Emitter* e, int index, int slot)
+{
+  int next = successor(e, index);
+  return next >= 0 && unboxable(e, next, slot);
+}
+
+static void saveState(Emitter* e, bool* s, bool* n)
+{
+  memcpy(s, e->validS, sizeof(bool) * e->slots);
+  memcpy(n, e->validN, sizeof(bool) * e->slots);
+}
+
+static void loadState(Emitter* e, const bool* s, const bool* n)
+{
+  memcpy(e->validS, s, sizeof(bool) * e->slots);
+  memcpy(e->validN, n, sizeof(bool) * e->slots);
+}
+
+// The state on entry to a label or resume point [index].
+static void resetState(Emitter* e, int index)
+{
+  for (int s = 0; s < e->slots; s++)
+  {
+    e->validN[s] = unboxable(e, index, s);
+    e->validS[s] = !e->validN[s];
+  }
+}
+
+// Which copy a slot was just written to.
+static void wrote(Emitter* e, int slot, bool unboxed)
+{
+  if (slot < 0 || slot >= e->slots) return;
+  e->validN[slot] = unboxed;
+  e->validS[slot] = !unboxed;
+}
+
+// Writes the code that takes the current state to what instruction [index]
+// expects, and updates the state.
+static void emitEdge(Emitter* e, int index, const char* indent)
+{
+  if (!e->unbox || index < 0) return;
+  const WirInst* target = &e->function->insts[index];
+  for (int s = 0; s < target->depth && s < e->slots; s++)
+  {
+    WirKind kind = kindAt(e, index, s);
+    if (kind == 0) continue;
+    if (unboxable(e, index, s))
+    {
+      if (!e->validN[s])
+      {
+        if (e->check)
+        {
+          aotBufferPrintf(e->out, "%sWREN_AOT_CHECK_KIND(%d, 0x01, %d);\n",
+                          indent, s, target->offset);
+        }
+        aotBufferPrintf(e->out, "%sN%d = AS_NUM(S[%d]);\n", indent, s, s);
+        e->validN[s] = true;
+      }
+    }
+    else if (!e->validS[s])
+    {
+      aotBufferPrintf(e->out, "%sS[%d] = NUM_VAL(N%d);\n", indent, s, s);
+      e->validS[s] = true;
+    }
+  }
+}
+
+// A goto to [offset], with the edge's conversions. The state is left as it was.
+static void emitGoto(Emitter* e, int offset, const char* indent)
+{
+  if (e->unbox)
+  {
+    bool* s = (bool*)malloc(sizeof(bool) * e->slots * 2);
+    saveState(e, s, s + e->slots);
+    emitEdge(e, indexOfOffset(e, offset), indent);
+    loadState(e, s, s + e->slots);
+    free(s);
+  }
+  aotBufferPrintf(e->out, "%sgoto L%d;\n", indent, offset);
+}
+
+// Boxes every live slot whose double is the only current copy.
+static void boxAll(Emitter* e, int depth, const char* indent)
+{
+  for (int s = 0; s < depth && s < e->slots; s++)
+  {
+    if (e->validN[s] && !e->validS[s])
+    {
+      aotBufferPrintf(e->out, "%sS[%d] = NUM_VAL(N%d);\n", indent, s, s);
+      e->validS[s] = true;
+    }
+  }
+}
+
+// After a handover: everything is in S.
+static void allBoxed(Emitter* e)
+{
+  for (int s = 0; s < e->slots; s++)
+  {
+    e->validS[s] = true;
+    e->validN[s] = false;
+  }
+}
+
+// A C expression for the boxed value of [slot].
+static const char* valueOf(const Emitter* e, int slot, char* buffer, int size)
+{
+  if (slot < e->slots && !e->validS[slot]) snprintf(buffer, size, "NUM_VAL(N%d)", slot);
+  else snprintf(buffer, size, "S[%d]", slot);
+  return buffer;
+}
+
+// A C expression for the double in [slot], which must hold a Num.
+static const char* numberOf(const Emitter* e, int slot, char* buffer, int size)
+{
+  if (slot < e->slots && e->validN[slot]) snprintf(buffer, size, "N%d", slot);
+  else snprintf(buffer, size, "AS_NUM(S[%d])", slot);
+  return buffer;
+}
+
+// The double each Num operator computes from x (the receiver) and y (the
+// argument), matching the core primitive, or NULL for comparisons.
 static const char* numExpression(WirNumOp op)
 {
   switch (op)
   {
-    case WIR_NUM_ADD: return "NUM_VAL(x + y)";
-    case WIR_NUM_SUB: return "NUM_VAL(x - y)";
-    case WIR_NUM_MUL: return "NUM_VAL(x * y)";
-    case WIR_NUM_DIV: return "NUM_VAL(x / y)";
-    case WIR_NUM_MOD: return "NUM_VAL(fmod(x, y))";
-    case WIR_NUM_LT:  return "BOOL_VAL(x < y)";
-    case WIR_NUM_GT:  return "BOOL_VAL(x > y)";
-    case WIR_NUM_LE:  return "BOOL_VAL(x <= y)";
-    case WIR_NUM_GE:  return "BOOL_VAL(x >= y)";
-    case WIR_NUM_EQ:  return "BOOL_VAL(x == y)";
-    case WIR_NUM_NE:  return "BOOL_VAL(x != y)";
-    case WIR_NUM_AND: return "NUM_VAL((uint32_t)x & (uint32_t)y)";
-    case WIR_NUM_OR:  return "NUM_VAL((uint32_t)x | (uint32_t)y)";
-    case WIR_NUM_XOR: return "NUM_VAL((uint32_t)x ^ (uint32_t)y)";
-    case WIR_NUM_SHL: return "NUM_VAL((uint32_t)x << (uint32_t)y)";
-    case WIR_NUM_SHR: return "NUM_VAL((uint32_t)x >> (uint32_t)y)";
-    case WIR_NUM_NEG: return "NUM_VAL(-x)";
-    case WIR_NUM_NOT: return "NUM_VAL(~(uint32_t)x)";
-    case WIR_NUM_NONE: break;
+    case WIR_NUM_ADD: return "x + y";
+    case WIR_NUM_SUB: return "x - y";
+    case WIR_NUM_MUL: return "x * y";
+    case WIR_NUM_DIV: return "x / y";
+    case WIR_NUM_MOD: return "fmod(x, y)";
+    case WIR_NUM_AND: return "(double)((uint32_t)x & (uint32_t)y)";
+    case WIR_NUM_OR:  return "(double)((uint32_t)x | (uint32_t)y)";
+    case WIR_NUM_XOR: return "(double)((uint32_t)x ^ (uint32_t)y)";
+    case WIR_NUM_SHL: return "(double)((uint32_t)x << (uint32_t)y)";
+    case WIR_NUM_SHR: return "(double)((uint32_t)x >> (uint32_t)y)";
+    case WIR_NUM_NEG: return "-x";
+    case WIR_NUM_NOT: return "(double)(~(uint32_t)x)";
+    default: return NULL;
   }
-  return NULL;
 }
 
-// Emits "if (operands are Nums) { result } else" ahead of the normal call, so
-// the call only runs when the fast path doesn't apply.
-// The C condition for a Num comparison, for fused branches.
+// The C condition for a Num comparison.
 static const char* numCondition(WirNumOp op)
 {
   switch (op)
@@ -49,137 +244,291 @@ static const char* numCondition(WirNumOp op)
   }
 }
 
-// [inst] is in an array of instructions: a fused branch reads the two after it.
-static void emitNumFastPath(AotBuffer* out, const WirInst* inst)
+static void emitCallMacro(Emitter* e, const WirInst* inst, const char* indent)
 {
-  const char* expression = numExpression(inst->numOp);
-  int receiver = inst->base;
-
-  if (inst->argc == 2)
+  if (inst->useCache)
   {
-    char test[96];
-    if (inst->knownNum == 3) snprintf(test, sizeof(test), "1");
-    else if (inst->knownNum == 1) snprintf(test, sizeof(test), "IS_NUM(S[%d])", receiver + 1);
-    else if (inst->knownNum == 2) snprintf(test, sizeof(test), "IS_NUM(S[%d])", receiver);
-    else snprintf(test, sizeof(test), "IS_NUM(S[%d]) && IS_NUM(S[%d])", receiver, receiver + 1);
-
-    if (inst->fusedBranch)
-    {
-      // Branch on the comparison; the jump instruction after the call only
-      // runs after the slow path.
-      const WirInst* jump = inst + 1;
-      aotBufferPrintf(out,
-                      "  if (%s)\n"
-                      "  {\n"
-                      "    double x = WREN_AOT_NUM(%d), y = WREN_AOT_NUM(%d);\n"
-                      "    if (%s(%s)) goto L%d;\n"
-                      "    goto L%d;\n"
-                      "  }\n"
-                      "  else\n",
-                      test, receiver, receiver + 1,
-                      jump->op == WIR_JUMP_IF_FALSY ? "!" : "",
-                      numCondition(inst->numOp), jump->target, inst[2].offset);
-      return;
-    }
-
-    aotBufferPrintf(out,
-                    "  if (%s)\n"
-                    "  {\n"
-                    "    double x = WREN_AOT_NUM(%d), y = WREN_AOT_NUM(%d);\n"
-                    "    S[%d] = %s;\n"
-                    "  }\n"
-                    "  else\n",
-                    test, receiver, receiver + 1, receiver, expression);
+    aotBufferPrintf(e->out, "%sWREN_AOT_CALL_CACHED(%d, %d, %d, %d, %d, %d);\n",
+                    indent, inst->next, inst->depth, inst->base, inst->argc,
+                    inst->operand, inst->site);
   }
   else
   {
-    aotBufferPrintf(out,
-                    "  if (IS_NUM(S[%d]))\n"
-                    "  {\n"
-                    "    double x = WREN_AOT_NUM(%d);\n"
-                    "    S[%d] = %s;\n"
-                    "  }\n"
-                    "  else\n",
-                    receiver, receiver, receiver, expression);
+    aotBufferPrintf(e->out, "%sWREN_AOT_CALL(%d, %d, %d, %d, %d, NULL);\n",
+                    indent, inst->next, inst->depth, inst->base, inst->argc,
+                    inst->operand);
   }
 }
 
-static void emitInst(AotBuffer* out, const WirInst* inst)
+// A call to a Num operator: the operator inline when the operands are Nums,
+// the call otherwise. Operands the analysis proves are Nums aren't tested, and
+// when all are, there is no call at all. [index] is the instruction's index: a
+// fused branch reads the two after it.
+static void emitNumCall(Emitter* e, int index)
 {
+  const WirInst* inst = &e->function->insts[index];
+  int receiver = inst->base;
+  int argument = receiver + 1;
+  bool binary = inst->argc == 2;
+
+  bool knownReceiver = knownNum(e, index, receiver) || (inst->knownNum & 1);
+  bool knownArgument = !binary || knownNum(e, index, argument) ||
+                       (inst->knownNum & 2);
+  bool total = knownReceiver && knownArgument;
+
+  char test[96] = "";
+  if (!knownReceiver)
+  {
+    snprintf(test, sizeof(test), "IS_NUM(S[%d])", receiver);
+  }
+  if (!knownArgument)
+  {
+    size_t length = strlen(test);
+    snprintf(test + length, sizeof(test) - length, "%sIS_NUM(S[%d])",
+             length > 0 ? " && " : "", argument);
+  }
+
+  char x[32], y[32];
+  numberOf(e, receiver, x, sizeof(x));
+  if (binary) numberOf(e, argument, y, sizeof(y));
+
+  saveState(e, e->savedS, e->savedN);
+
+  const char* indent = total ? "  " : "    ";
+  if (total) aotBufferPrintf(e->out, "  {\n");
+  else aotBufferPrintf(e->out, "  if (%s)\n  {\n", test);
+
+  if (binary) aotBufferPrintf(e->out, "%sdouble x = %s, y = %s;\n", indent, x, y);
+  else aotBufferPrintf(e->out, "%sdouble x = %s;\n", indent, x);
+
+  const char* condition = numCondition(inst->numOp);
+  bool fallsThrough = true;
+  if (inst->fusedBranch)
+  {
+    // Branch on the comparison; the jump instruction after the call only runs
+    // after the slow path.
+    const WirInst* jump = inst + 1;
+    char inner[16];
+    snprintf(inner, sizeof(inner), "%s  ", indent);
+    aotBufferPrintf(e->out, "%sif (%s(%s))\n%s{\n",
+                    indent, jump->op == WIR_JUMP_IF_FALSY ? "!" : "",
+                    condition, indent);
+    emitGoto(e, jump->target, inner);
+    aotBufferPrintf(e->out, "%s}\n", indent);
+    emitGoto(e, inst[2].offset, indent);
+    fallsThrough = false;
+  }
+  else if (condition != NULL)
+  {
+    aotBufferPrintf(e->out, "%sS[%d] = BOOL_VAL(%s);\n", indent, receiver, condition);
+    wrote(e, receiver, false);
+  }
+  else if (wantUnboxed(e, index, receiver))
+  {
+    aotBufferPrintf(e->out, "%sN%d = %s;\n", indent, receiver,
+                    numExpression(inst->numOp));
+    wrote(e, receiver, true);
+  }
+  else
+  {
+    aotBufferPrintf(e->out, "%sS[%d] = NUM_VAL(%s);\n", indent, receiver,
+                    numExpression(inst->numOp));
+    wrote(e, receiver, false);
+  }
+  aotBufferPrintf(e->out, "  }\n");
+
+  if (total)
+  {
+    e->ends = !fallsThrough;
+    return;
+  }
+
+  // The slow path: a real call, so everything is boxed first.
+  saveState(e, e->fastS, e->fastN);
+  loadState(e, e->savedS, e->savedN);
+  aotBufferPrintf(e->out, "  else\n  {\n");
+  boxAll(e, inst->depth, "    ");
+  emitCallMacro(e, inst, "    ");
+  wrote(e, receiver, false);
+  if (!inst->fusedBranch && wantUnboxed(e, index, receiver))
+  {
+    // A Num operator on a Num receiver returns a Num, and the analysis proved
+    // the result is one.
+    aotBufferPrintf(e->out, "    N%d = AS_NUM(S[%d]);\n", receiver, receiver);
+    e->validN[receiver] = true;
+  }
+  aotBufferPrintf(e->out, "  }\n");
+
+  // Both paths reach the next instruction: only what is current on both is
+  // current after.
+  if (fallsThrough)
+  {
+    for (int s = 0; s < e->slots; s++)
+    {
+      e->validS[s] = e->validS[s] && e->fastS[s];
+      e->validN[s] = e->validN[s] && e->fastN[s];
+    }
+  }
+}
+
+static void emitConstant(Emitter* e, int index)
+{
+  const WirInst* inst = &e->function->insts[index];
+  Value constant = e->function->fn->constants.data[inst->index];
+  if (e->unbox && IS_NUM(constant) && isfinite(AS_NUM(constant)) &&
+      wantUnboxed(e, index, inst->dst))
+  {
+    // %.17g gives back the same double; it needs a '.' or exponent to be a
+    // double literal.
+    char literal[64];
+    snprintf(literal, sizeof(literal), "%.17g", AS_NUM(constant));
+    if (strpbrk(literal, ".e") == NULL) strcat(literal, ".0");
+    aotBufferPrintf(e->out, "  N%d = %s;\n", inst->dst, literal);
+    wrote(e, inst->dst, true);
+    return;
+  }
+  aotBufferPrintf(e->out, "  S[%d] = K[%d];\n", inst->dst, inst->index);
+  wrote(e, inst->dst, false);
+}
+
+static void emitMove(Emitter* e, int index)
+{
+  const WirInst* inst = &e->function->insts[index];
+  char value[32];
+  if (e->unbox && inst->src < e->slots && e->validN[inst->src] &&
+      wantUnboxed(e, index, inst->dst))
+  {
+    aotBufferPrintf(e->out, "  N%d = N%d;\n", inst->dst, inst->src);
+    wrote(e, inst->dst, true);
+    return;
+  }
+  aotBufferPrintf(e->out, "  S[%d] = %s;\n", inst->dst,
+                  valueOf(e, inst->src, value, sizeof(value)));
+  wrote(e, inst->dst, false);
+}
+
+// JUMP_IF_FALSY / JUMP_IF_TRUTHY. A value the analysis proves is never falsy
+// (or always is) needs no test.
+static void emitConditionalJump(Emitter* e, int index)
+{
+  const WirInst* inst = &e->function->insts[index];
+  WirKind kind = kindAt(e, index, inst->src);
+  const WirKind falsy = WIR_KIND_FALSE | WIR_KIND_NULL;
+  bool jumpIfFalsy = inst->op == WIR_JUMP_IF_FALSY;
+
+  if (e->types != NULL && kind != 0 && (kind & falsy) == 0)
+  {
+    if (!jumpIfFalsy)
+    {
+      emitGoto(e, inst->target, "  ");
+      e->ends = true;
+    }
+    return;
+  }
+  if (e->types != NULL && kind != 0 && (kind & ~falsy) == 0)
+  {
+    if (jumpIfFalsy)
+    {
+      emitGoto(e, inst->target, "  ");
+      e->ends = true;
+    }
+    return;
+  }
+
+  char value[32];
+  aotBufferPrintf(e->out, "  if (%swrenIsFalsyValue(%s))\n  {\n",
+                  jumpIfFalsy ? "" : "!",
+                  valueOf(e, inst->src, value, sizeof(value)));
+  emitGoto(e, inst->target, "    ");
+  aotBufferPrintf(e->out, "  }\n");
+}
+
+static void emitInst(Emitter* e, int index)
+{
+  const WirInst* inst = &e->function->insts[index];
+  AotBuffer* out = e->out;
   int d = inst->depth;
+  char a[32], b[32];
 
   switch (inst->op)
   {
     case WIR_CONSTANT:
-      aotBufferPrintf(out, "  S[%d] = K[%d];\n", inst->dst, inst->index);
+      emitConstant(e, index);
       break;
 
     case WIR_NULL:
       aotBufferPrintf(out, "  S[%d] = NULL_VAL;\n", inst->dst);
+      wrote(e, inst->dst, false);
       break;
 
     case WIR_FALSE:
       aotBufferPrintf(out, "  S[%d] = FALSE_VAL;\n", inst->dst);
+      wrote(e, inst->dst, false);
       break;
 
     case WIR_TRUE:
       aotBufferPrintf(out, "  S[%d] = TRUE_VAL;\n", inst->dst);
+      wrote(e, inst->dst, false);
       break;
 
     case WIR_MOVE:
-      aotBufferPrintf(out, "  S[%d] = S[%d];\n", inst->dst, inst->src);
+      emitMove(e, index);
       break;
 
     case WIR_LOAD_UPVALUE:
       aotBufferPrintf(out, "  S[%d] = *UV[%d]->value;\n", inst->dst, inst->index);
+      wrote(e, inst->dst, false);
       break;
 
     case WIR_STORE_UPVALUE:
-      aotBufferPrintf(out, "  *UV[%d]->value = S[%d];\n", inst->index, inst->src);
+      aotBufferPrintf(out, "  *UV[%d]->value = %s;\n", inst->index,
+                      valueOf(e, inst->src, a, sizeof(a)));
       break;
 
     case WIR_LOAD_MODULE_VAR:
       aotBufferPrintf(out, "  S[%d] = WREN_AOT_MODVARS()[WREN_AOT_U16(%d)];\n",
                       inst->dst, inst->operand);
+      wrote(e, inst->dst, false);
       break;
 
     case WIR_STORE_MODULE_VAR:
-      aotBufferPrintf(out, "  WREN_AOT_MODVARS()[WREN_AOT_U16(%d)] = S[%d];\n",
-                      inst->operand, inst->src);
+      aotBufferPrintf(out, "  WREN_AOT_MODVARS()[WREN_AOT_U16(%d)] = %s;\n",
+                      inst->operand, valueOf(e, inst->src, a, sizeof(a)));
       break;
 
     case WIR_LOAD_FIELD:
       aotBufferPrintf(out,
-                      "  S[%d] = WREN_AOT_FIELDS(S[%d])[WREN_AOT_U8(%d)];\n",
-                      inst->dst, inst->base, inst->operand);
+                      "  S[%d] = WREN_AOT_FIELDS(%s)[WREN_AOT_U8(%d)];\n",
+                      inst->dst, valueOf(e, inst->base, a, sizeof(a)),
+                      inst->operand);
+      wrote(e, inst->dst, false);
       break;
 
     case WIR_STORE_FIELD:
       aotBufferPrintf(out,
-                      "  WREN_AOT_FIELDS(S[%d])[WREN_AOT_U8(%d)] = S[%d];\n",
-                      inst->base, inst->operand, inst->src);
+                      "  WREN_AOT_FIELDS(%s)[WREN_AOT_U8(%d)] = %s;\n",
+                      valueOf(e, inst->base, a, sizeof(a)), inst->operand,
+                      valueOf(e, inst->src, b, sizeof(b)));
       break;
 
     case WIR_JUMP:
-      aotBufferPrintf(out, "  goto L%d;\n", inst->target);
+      emitGoto(e, inst->target, "  ");
+      e->ends = true;
       break;
 
     case WIR_JUMP_IF_FALSY:
-      aotBufferPrintf(out, "  if (wrenIsFalsyValue(S[%d])) goto L%d;\n",
-                      inst->src, inst->target);
-      break;
-
     case WIR_JUMP_IF_TRUTHY:
-      aotBufferPrintf(out, "  if (!wrenIsFalsyValue(S[%d])) goto L%d;\n",
-                      inst->src, inst->target);
+      emitConditionalJump(e, index);
       break;
 
     case WIR_CALL:
       if (inst->numOp != WIR_NUM_NONE)
       {
-        emitNumFastPath(out, inst);
+        emitNumCall(e, index);
+        break;
       }
-      else if (inst->quickOp != WIR_QUICK_NONE)
+      boxAll(e, d, "  ");
+      if (inst->quickOp != WIR_QUICK_NONE)
       {
         // The quick helper first; the call only if it misses.
         aotBufferPrintf(out,
@@ -189,39 +538,33 @@ static void emitInst(AotBuffer* out, const WirInst* inst)
                         "  else\n",
                         wirQuickHelper(inst->quickOp), inst->base, inst->base);
       }
-      if (inst->useCache)
-      {
-        aotBufferPrintf(out, "  WREN_AOT_CALL_CACHED(%d, %d, %d, %d, %d, %d);\n",
-                        inst->next, d, inst->base, inst->argc, inst->operand,
-                        inst->site);
-      }
-      else
-      {
-        aotBufferPrintf(out, "  WREN_AOT_CALL(%d, %d, %d, %d, %d, NULL);\n",
-                        inst->next, d, inst->base, inst->argc, inst->operand);
-      }
-      if (inst->numOp == WIR_NUM_NONE && inst->quickOp != WIR_QUICK_NONE)
-      {
-        aotBufferPrintf(out, "  }\n");
-      }
+      emitCallMacro(e, inst, "  ");
+      if (inst->quickOp != WIR_QUICK_NONE) aotBufferPrintf(out, "  }\n");
+      wrote(e, inst->base, false);
       break;
 
     case WIR_SUPER:
+      boxAll(e, d, "  ");
       aotBufferPrintf(out,
                       "  WREN_AOT_CALL(%d, %d, %d, %d, %d, AS_CLASS(K[%d]));\n",
                       inst->next, d, inst->base, inst->argc, inst->operand,
                       inst->index);
+      wrote(e, inst->base, false);
       break;
 
     case WIR_CLOSE_UPVALUE:
+      // Only captured slots have open upvalues, and those are never unboxed.
       aotBufferPrintf(out, "  wrenAotCloseUpvalues(fiber, S + %d);\n", inst->src);
       break;
 
     case WIR_RETURN:
-      aotBufferPrintf(out, "  WREN_AOT_RETURN_VALUE(S[%d]);\n", inst->src);
+      aotBufferPrintf(out, "  WREN_AOT_RETURN_VALUE(%s);\n",
+                      valueOf(e, inst->src, a, sizeof(a)));
+      e->ends = true;
       break;
 
     case WIR_CONSTRUCT:
+      boxAll(e, d, "  ");
       aotBufferPrintf(out,
                       "  {\n"
                       "    Value v_;\n"
@@ -229,27 +572,33 @@ static void emitInst(AotBuffer* out, const WirInst* inst)
                       "    v_ = wrenNewInstance(vm, AS_CLASS(S[0]));\n"
                       "    S[0] = v_;\n"
                       "  }\n", d);
+      allBoxed(e);
       break;
 
     case WIR_FOREIGN_CONSTRUCT:
+      boxAll(e, d, "  ");
       aotBufferPrintf(out,
                       "  WREN_AOT_SAVE(%d);\n"
                       "  WREN_AOT_SYNC(%d);\n"
                       "  wrenAotForeignConstruct(vm, fiber, S);\n"
                       "  WREN_AOT_RELOAD();\n"
                       "  WREN_AOT_CHECK_ERROR();\n", inst->next, d);
+      allBoxed(e);
       break;
 
     case WIR_CLOSURE:
+      boxAll(e, d, "  ");
       aotBufferPrintf(out,
                       "  WREN_AOT_SYNC(%d);\n"
                       "  wrenAotMakeClosure(vm, fiber, frame, S + %d, "
                       "AS_FN(K[%d]), code + %d);\n",
                       d, inst->dst, inst->index, inst->operand);
+      allBoxed(e);
       break;
 
     case WIR_CLASS:
     case WIR_FOREIGN_CLASS:
+      boxAll(e, d, "  ");
       aotBufferPrintf(out,
                       "  WREN_AOT_SAVE(%d);\n"
                       "  WREN_AOT_SYNC(%d);\n"
@@ -258,17 +607,21 @@ static void emitInst(AotBuffer* out, const WirInst* inst)
                       inst->next, d,
                       inst->op == WIR_CLASS ? inst->index : -1,
                       inst->op == WIR_CLASS ? "NULL" : "fn->module");
+      allBoxed(e);
       break;
 
     case WIR_END_CLASS:
+      boxAll(e, d, "  ");
       aotBufferPrintf(out,
                       "  WREN_AOT_SAVE(%d);\n"
                       "  WREN_AOT_SYNC(%d);\n"
                       "  wrenAotEndClass(vm);\n"
                       "  WREN_AOT_CHECK_ERROR();\n", inst->next, d);
+      allBoxed(e);
       break;
 
     case WIR_METHOD:
+      boxAll(e, d, "  ");
       aotBufferPrintf(out,
                       "  WREN_AOT_SAVE(%d);\n"
                       "  WREN_AOT_SYNC(%d);\n"
@@ -277,15 +630,18 @@ static void emitInst(AotBuffer* out, const WirInst* inst)
                       "  WREN_AOT_CHECK_ERROR();\n",
                       inst->next, d, inst->index ? "true" : "false",
                       inst->operand, d - 1, d - 2);
+      allBoxed(e);
       break;
 
     case WIR_END_MODULE:
       aotBufferPrintf(out,
                       "  vm->lastModule = fn->module;\n"
                       "  S[%d] = NULL_VAL;\n", inst->dst);
+      wrote(e, inst->dst, false);
       break;
 
     case WIR_IMPORT_MODULE:
+      boxAll(e, d, "  ");
       aotBufferPrintf(out,
                       "  WREN_AOT_SAVE(%d);\n"
                       "  WREN_AOT_SYNC(%d);\n"
@@ -303,9 +659,11 @@ static void emitInst(AotBuffer* out, const WirInst* inst)
                       "  vm->lastModule = AS_MODULE(S[%d]);\n",
                       inst->next, d, inst->index, inst->dst, inst->dst,
                       inst->dst + 1, inst->dst, inst->dst);
+      allBoxed(e);
       break;
 
     case WIR_IMPORT_VARIABLE:
+      boxAll(e, d, "  ");
       aotBufferPrintf(out,
                       "  WREN_AOT_SAVE(%d);\n"
                       "  WREN_AOT_SYNC(%d);\n"
@@ -315,12 +673,15 @@ static void emitInst(AotBuffer* out, const WirInst* inst)
                       "    WREN_AOT_CHECK_ERROR();\n"
                       "    S[%d] = v_;\n"
                       "  }\n", inst->next, d, inst->index, inst->dst);
+      allBoxed(e);
       break;
 
     case WIR_INTERPRET:
+      boxAll(e, d, "  ");
       aotBufferPrintf(out,
                       "  WREN_AOT_SAVE(%d);\n"
                       "  return WREN_AOT_INTERPRET;\n", inst->offset);
+      e->ends = true;
       break;
 
     case WIR_NOP:
@@ -373,23 +734,78 @@ static bool factMayChange(const WirFunction* function, const WirTypes* types,
 }
 
 void aotEmitC(AotBuffer* out, const char* name, const WirFunction* function,
-              const WirTypes* checkTypes)
+              const WirTypes* types, const AotCOptions* options)
 {
+  Emitter e;
+  memset(&e, 0, sizeof(e));
+  e.out = out;
+  e.function = function;
+  e.types = types;
+  e.check = types != NULL && options->checkTypes;
+  e.unbox = types != NULL && options->unbox;
+  e.slots = types != NULL ? types->slots : 0;
+
+  int n = e.slots > 0 ? e.slots : 1;
+  bool* states = (bool*)calloc((size_t)n * 6, sizeof(bool));
+  e.validS = states;
+  e.validN = states + n;
+  e.savedS = states + n * 2;
+  e.savedN = states + n * 3;
+  e.fastS = states + n * 4;
+  e.fastN = states + n * 5;
+
+  e.codeLength = function->fn->code.count;
+  e.indexOf = (int*)malloc(sizeof(int) * (e.codeLength > 0 ? e.codeLength : 1));
+  for (int i = 0; i < e.codeLength; i++) e.indexOf[i] = -1;
+  for (int i = 0; i < function->count; i++)
+  {
+    e.indexOf[function->insts[i].offset] = i;
+  }
+
   aotBufferPrintf(out,
                   "static int %s(WrenVM* vm, ObjFiber* fiber, CallFrame* frame)\n"
                   "{\n"
-                  "  WREN_AOT_BEGIN();\n"
+                  "  WREN_AOT_BEGIN();\n", name);
+
+  // A double for every slot that is unboxed anywhere.
+  if (e.unbox)
+  {
+    for (int s = 0; s < e.slots; s++)
+    {
+      for (int i = 0; i < function->count; i++)
+      {
+        if (s < function->insts[i].depth && unboxable(&e, i, s))
+        {
+          aotBufferPrintf(out, "  double N%d = 0;\n", s);
+          break;
+        }
+      }
+    }
+  }
+
+  aotBufferPrintf(out,
                   "  WREN_AOT_DEBUG_CHECK();\n"
                   "  switch (WREN_AOT_IP())\n"
-                  "  {\n", name);
+                  "  {\n");
 
+  // Entering at a resume point: S holds every slot, so the doubles are loaded
+  // from it.
   for (int i = 0; i < function->count; i++)
   {
     const WirInst* inst = &function->insts[i];
-    if (inst->isResume)
+    if (!inst->isResume) continue;
+    aotBufferPrintf(out, "    case %d:\n", inst->offset);
+    for (int s = 0; s < inst->depth && s < e.slots; s++)
     {
-      aotBufferPrintf(out, "    case %d: goto L%d;\n", inst->offset, inst->offset);
+      if (!unboxable(&e, i, s)) continue;
+      if (e.check)
+      {
+        aotBufferPrintf(out, "      WREN_AOT_CHECK_KIND(%d, 0x01, %d);\n",
+                        s, inst->offset);
+      }
+      aotBufferPrintf(out, "      N%d = AS_NUM(S[%d]);\n", s, s);
     }
+    aotBufferPrintf(out, "      goto L%d;\n", inst->offset);
   }
 
   aotBufferPrintf(out,
@@ -402,19 +818,30 @@ void aotEmitC(AotBuffer* out, const char* name, const WirFunction* function,
     if (inst->isTarget || inst->isResume)
     {
       aotBufferPrintf(out, "L%d:;\n", inst->offset);
+      resetState(&e, i);
     }
     aotBufferPrintf(out, "  // %d: %s (line %d)\n",
                     inst->offset, wirOpcodeName(inst->op), inst->line);
-    for (int s = 0; checkTypes != NULL && s < inst->depth && s < checkTypes->slots; s++)
+    for (int s = 0; e.check && s < inst->depth && s < e.slots; s++)
     {
-      WirKind kind = wirKindOf(checkTypes, i, s);
+      WirKind kind = wirKindOf(types, i, s);
       if (kind == 0 || kind == WIR_KIND_ANY) continue;
-      if (!factMayChange(function, checkTypes, i, s)) continue;
+      // A slot held only in its double was checked when it was unboxed.
+      if (!e.validS[s]) continue;
+      if (!factMayChange(function, types, i, s)) continue;
       aotBufferPrintf(out, "  WREN_AOT_CHECK_KIND(%d, 0x%02x, %d);\n", s, kind, inst->offset);
     }
-    emitInst(out, inst);
+    e.ends = false;
+    emitInst(&e, i);
+
+    // Into the next instruction.
+    int next = successor(&e, i);
+    if (next >= 0 && !e.ends) emitEdge(&e, next, "  ");
   }
 
   // Every path ends in a return or a jump; this keeps compilers quiet.
   aotBufferPrintf(out, "  return WREN_AOT_INTERPRET;\n}\n\n");
+
+  free(states);
+  free(e.indexOf);
 }

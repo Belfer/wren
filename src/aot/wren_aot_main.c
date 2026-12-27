@@ -38,6 +38,7 @@ typedef struct
   bool dumpWir;
   bool dumpTypes;
   bool checkTypes;
+  bool noUnbox;
   bool x64;   // --backend x64*: machine code in <output>.obj/.o, glue in <output>.c
   AotX64Target x64Target;
   bool a64;   // --backend a64: AArch64 machine code in <output>.o, glue in <output>.c
@@ -73,6 +74,8 @@ static void usage(void)
     "                    instruction's live slots to stdout.\n"
     "  --check-types     C backend only: check every proven type at run time\n"
     "                    (aborts on a mismatch). For testing the analysis.\n"
+    "  --no-unbox        C backend only: keep every value boxed (no doubles\n"
+    "                    for proven Nums). For comparing.\n"
     "  --verbose         Report functions that could not be compiled.\n");
 }
 
@@ -357,13 +360,18 @@ static bool compileModule(const Options* options, const char* path,
       }
       else
       {
-        // The checks roughly double a function's code, which is too much for
-        // C compilers on the few huge functions of test/limit.
-        bool check = options->checkTypes && function.count <= 4000;
+        // The type analysis drives unboxing and the checks. The checks roughly
+        // double a function's code, which is too much for C compilers on the
+        // few huge functions of test/limit, so those get neither.
+        AotCOptions cOptions;
+        cOptions.checkTypes = options->checkTypes;
+        cOptions.unbox = !options->noUnbox;
+        bool typed = (cOptions.checkTypes || cOptions.unbox) &&
+                     function.count <= 4000;
         WirTypes types;
-        if (check) wirInferTypes(&function, &wirOptions, &types);
-        aotEmitC(out, fnName, &function, check ? &types : NULL);
-        if (check) wirFreeTypes(&types);
+        if (typed) wirInferTypes(&function, &wirOptions, &types);
+        aotEmitC(out, fnName, &function, typed ? &types : NULL, &cOptions);
+        if (typed) wirFreeTypes(&types);
       }
       if (error != NULL)
       {
@@ -490,6 +498,7 @@ int main(int argc, const char* argv[])
     else if (strcmp(arg, "--dump-wir") == 0) options.dumpWir = true;
     else if (strcmp(arg, "--dump-types") == 0) options.dumpTypes = true;
     else if (strcmp(arg, "--check-types") == 0) options.checkTypes = true;
+    else if (strcmp(arg, "--no-unbox") == 0) options.noUnbox = true;
     else if (strcmp(arg, "--verbose") == 0) options.verbose = true;
     else if (strcmp(arg, "--help") == 0 || strcmp(arg, "-h") == 0)
     {

@@ -1511,3 +1511,109 @@ in `method_call`) and list elements. Those need the guards of 9b to 9e.
 9b: slots proven Num between handover points become unboxed doubles in the
 C backend, the Num fast paths drop the checks the facts prove, and values
 are boxed only where native code can hand over.
+
+
+## 22. Milestone 9b: status
+
+The C backend keeps proven Nums in C doubles. Unboxing is on by default;
+`wren_aot --no-unbox` gives the 9a code, for comparing.
+
+### What changed
+
+- `wren_aot_c.c` now runs the type analysis on every function it compiles
+  (up to 4,000 instructions, as for the checks) and tracks, while it writes
+  the code, which copy of each slot is current: the boxed value in `S[n]`,
+  the double `Nn`, or both.
+- A slot is unboxed before an instruction when the analysis proves it a Num
+  there and no closure captures it. Before each instruction, an unboxed slot
+  has its double current and every other live slot has `S` current. The
+  conversions go on the edges: before a `goto`, or between two
+  instructions. At labels and resume points nothing more than that is
+  assumed, so every edge into one agrees.
+- Entering at a resume point through the IP switch loads the doubles from
+  `S`. The facts are proofs, so the slots hold Nums whoever ran the frame
+  (ground rule 2).
+- Before anything that can hand over (a call that isn't done inline, an
+  allocation, `INTERPRET`, class and import helpers) every live slot is
+  boxed (ground rule 1). A call only changes slots from its base up, so the
+  doubles below it stay current after the call.
+- Num operators: operands the analysis proves are Nums aren't tested, and
+  when all are, the call and its slow path are gone: `a + b` is one line of
+  C on doubles. Results go to the double when the next instruction wants
+  one. Fused compare-and-branch works on doubles too. Num constants become
+  C literals, so the C compiler can fold them.
+- Jumps on a value the analysis proves is never falsy (a Num, a non-null
+  object) or always falsy lose their test.
+- `--check-types` still works with unboxing: it checks slots whose boxed
+  copy is current, and checks every slot as it is unboxed.
+
+For a loop on locals the result is the C a person would write:
+
+```c
+L6:;
+  N3 = N2;
+  N4 = 1000.0;
+  {
+  double x = N3, y = N4;
+  if (!(x < y)) goto L43;
+  goto L16;
+  }
+  ...
+L16:;
+  N3 = N1; N4 = N2; N5 = 2.0;
+  { double x = N4, y = N5; N4 = x * y; }
+  { double x = N3, y = N4; N3 = x + y; }
+  N1 = N3;
+  ...
+  goto L6;
+```
+
+### How it was tested
+
+- New tests in `test/aot/unbox/`: a local that changes from Num to String
+  mid-loop, a counter a closure writes while the loop runs, a fiber that
+  yields from inside a loop on Nums (it re-enters through the IP switch and
+  reloads its doubles), a runtime error after values were unboxed, and Num
+  operators with one proven operand and one unknown.
+- The whole suite, 890 tests with the new ones, passes on the interpreter,
+  C and x64 runners: Windows Release and Debug, Linux Release.
+- AArch64 (cross-built, run under qemu): 890 of 890 on the C and a64
+  runners.
+- `--check-types` with unboxing: 12,833 checks; 890 of 890 pass and every
+  benchmark runs clean.
+- GC stress (Windows): all three runners fail the same nine tests, the
+  eight known ones plus `call_wren_call_root`, which is the VM bug that
+  branch `gc-stress-fix` fixes. Every unboxing test passes under stress.
+- `util/aot_types.py`: 49 of 49; coverage unchanged (2,641 functions
+  attached, none rejected, 27 fallbacks). 1,146 functions in the test build
+  use doubles.
+
+### Speed
+
+Idle Linux machine, best of 5, each benchmark's own `elapsed` in ms:
+
+| benchmark       | interpreter | C, 9a | C, 9b | x64 |
+|-----------------|------------:|------:|------:|----:|
+| `fib`           |         243 |    73 |    68 |  74 |
+| `delta_blue`    |         143 |    64 |    66 |  64 |
+| `method_call`   |         122 |    63 |    63 |  64 |
+| `binary_trees`  |         248 |   155 |   157 | 153 |
+| `for`           |          99 |    39 |    41 |  36 |
+| `string_equals` |         241 |   142 |   140 | 138 |
+| `map_numeric`   |        1192 |  1011 |  1018 |1023 |
+| `map_string`    |         109 |    93 |    93 |  92 |
+
+No change beyond noise, as the plan expected. The benchmarks keep their hot
+values in places the analysis can't prove: parameters (`n` in `fib`),
+fields (`method_call`, `delta_blue`), module variables (`sum` in `for`) and
+list elements. Where values are proven, the gain is there: a 20-million
+iteration `while` loop on locals (`total = total + (i % 7) * 3 - 1`) takes
+1,820 ms interpreted, 311 ms in the 9a code and 195 ms with unboxing, 1.6×
+over 9a and 9.3× over the interpreter.
+
+### Next
+
+9c, counted loops: the `for (x in range)` shape becomes a loop on a double,
+which also gives the loop variable to 9b. Then 9d (unboxed-argument variants
+with direct calls), which is what `fib` needs, since its hot value is a
+parameter.
