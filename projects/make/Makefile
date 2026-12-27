@@ -12,37 +12,51 @@ ifeq ($(config),release_64bit)
   wren_config = release_64bit
   wren_shared_config = release_64bit
   wren_test_config = release_64bit
+  wren_aot_config = release_64bit
+  wren_test_aot_config = release_64bit
+  wren_test_aot_x64_config = release_64bit
 
 else ifeq ($(config),release_32bit)
   wren_config = release_32bit
   wren_shared_config = release_32bit
   wren_test_config = release_32bit
+  wren_aot_config = release_32bit
+  wren_test_aot_config = release_32bit
 
 else ifeq ($(config),release_64bit-no-nan-tagging)
   wren_config = release_64bit-no-nan-tagging
   wren_shared_config = release_64bit-no-nan-tagging
   wren_test_config = release_64bit-no-nan-tagging
+  wren_aot_config = release_64bit-no-nan-tagging
+  wren_test_aot_config = release_64bit-no-nan-tagging
 
 else ifeq ($(config),debug_64bit)
   wren_config = debug_64bit
   wren_shared_config = debug_64bit
   wren_test_config = debug_64bit
+  wren_aot_config = debug_64bit
+  wren_test_aot_config = debug_64bit
+  wren_test_aot_x64_config = debug_64bit
 
 else ifeq ($(config),debug_32bit)
   wren_config = debug_32bit
   wren_shared_config = debug_32bit
   wren_test_config = debug_32bit
+  wren_aot_config = debug_32bit
+  wren_test_aot_config = debug_32bit
 
 else ifeq ($(config),debug_64bit-no-nan-tagging)
   wren_config = debug_64bit-no-nan-tagging
   wren_shared_config = debug_64bit-no-nan-tagging
   wren_test_config = debug_64bit-no-nan-tagging
+  wren_aot_config = debug_64bit-no-nan-tagging
+  wren_test_aot_config = debug_64bit-no-nan-tagging
 
 else
   $(error "invalid configuration $(config)")
 endif
 
-PROJECTS := wren wren_shared wren_test
+PROJECTS := wren wren_shared wren_test wren_aot wren_test_aot wren_test_aot_x64
 
 .PHONY: all clean help $(PROJECTS) 
 
@@ -66,10 +80,31 @@ ifneq (,$(wren_test_config))
 	@${MAKE} --no-print-directory -C . -f wren_test.make config=$(wren_test_config)
 endif
 
+wren_aot: wren
+ifneq (,$(wren_aot_config))
+	@echo "==== Building wren_aot ($(wren_aot_config)) ===="
+	@${MAKE} --no-print-directory -C . -f wren_aot.make config=$(wren_aot_config)
+endif
+
+wren_test_aot: wren wren_aot
+ifneq (,$(wren_test_aot_config))
+	@echo "==== Building wren_test_aot ($(wren_test_aot_config)) ===="
+	@${MAKE} --no-print-directory -C . -f wren_test_aot.make config=$(wren_test_aot_config)
+endif
+
+wren_test_aot_x64: wren wren_aot
+ifneq (,$(wren_test_aot_x64_config))
+	@echo "==== Building wren_test_aot_x64 ($(wren_test_aot_x64_config)) ===="
+	@${MAKE} --no-print-directory -C . -f wren_test_aot_x64.make config=$(wren_test_aot_x64_config)
+endif
+
 clean:
 	@${MAKE} --no-print-directory -C . -f wren.make clean
 	@${MAKE} --no-print-directory -C . -f wren_shared.make clean
 	@${MAKE} --no-print-directory -C . -f wren_test.make clean
+	@${MAKE} --no-print-directory -C . -f wren_aot.make clean
+	@${MAKE} --no-print-directory -C . -f wren_test_aot.make clean
+	@${MAKE} --no-print-directory -C . -f wren_test_aot_x64.make clean
 
 help:
 	@echo "Usage: make [config=name] [target]"
@@ -88,5 +123,8 @@ help:
 	@echo "   wren"
 	@echo "   wren_shared"
 	@echo "   wren_test"
+	@echo "   wren_aot"
+	@echo "   wren_test_aot"
+	@echo "   wren_test_aot_x64"
 	@echo ""
 	@echo "For more information, see https://github.com/premake/premake-core/wiki"

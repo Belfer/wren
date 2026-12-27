@@ -282,6 +282,26 @@ typedef struct
   // only be set for fns, and not ObjFns that represent methods or scripts.
   int arity;
   FnDebug* debug;
+
+#if WREN_AOT
+  // Native code for this function, attached when its module matched a
+  // registered AOT module. NULL when the function runs interpreted.
+  const struct sWrenAotFunction* aot;
+
+  // A WrenAotAccessor: whether the method is a plain field getter or setter,
+  // which wrenAotCall does without a frame. Set when the module attaches.
+  uint8_t aotAccessor;
+
+  // Set once this function's unboxed variant has given up (too deep), so the
+  // machine-code backends don't try it again (milestone 9f).
+  uint8_t aotVariantOff;
+
+  // One entry per call site (CODE_CALL_*, in bytecode order), for native
+  // code to remember the class it last called a method on. Allocated when the
+  // module attaches; NULL for a function with no native code.
+  struct sWrenAotCallCache* aotCache;
+  int aotCacheCount;
+#endif
 } ObjFn;
 
 // An instance of a first-class function and the environment it has closed over.
@@ -296,6 +316,26 @@ typedef struct
   // The upvalues this function has closed over.
   ObjUpvalue* upvalues[FLEXIBLE_ARRAY];
 } ObjClosure;
+
+#if WREN_AOT
+// A call site's cache (see ObjFn.aotCache): the receiver class native code
+// last called the site's method on, and that method: [closure] for a block
+// method with native code or a plain accessor, otherwise [primitive] for a
+// primitive. classObj is NULL when empty.
+//
+// A foreign method is kept apart, in [foreignClass] and [foreign], with
+// classObj NULL. The machine-code backends check only classObj inline, so
+// they miss and reach wrenAotCallCached, which takes the foreign case. At most
+// one of classObj and foreignClass is set.
+typedef struct sWrenAotCallCache
+{
+  ObjClass* classObj;
+  ObjClosure* closure;
+  Primitive primitive;
+  ObjClass* foreignClass;
+  WrenForeignMethodFn foreign;
+} WrenAotCallCache;
+#endif
 
 typedef struct
 {

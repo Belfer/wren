@@ -21,6 +21,9 @@
     <ClInclude Include="..\..\src\optional\wren_opt_random.h">
       <Filter>optional</Filter>
     </ClInclude>
+    <ClInclude Include="..\..\src\vm\wren_aot.h">
+      <Filter>vm</Filter>
+    </ClInclude>
     <ClInclude Include="..\..\src\vm\wren_common.h">
       <Filter>vm</Filter>
     </ClInclude>
@@ -31,6 +34,9 @@
       <Filter>vm</Filter>
     </ClInclude>
     <ClInclude Include="..\..\src\vm\wren_debug.h">
+      <Filter>vm</Filter>
+    </ClInclude>
+    <ClInclude Include="..\..\src\vm\wren_math.h">
       <Filter>vm</Filter>
     </ClInclude>
     <ClInclude Include="..\..\src\vm\wren_opcodes.h">
@@ -55,6 +61,9 @@
     </ClCompile>
     <ClCompile Include="..\..\src\optional\wren_opt_random.c">
       <Filter>optional</Filter>
+    </ClCompile>
+    <ClCompile Include="..\..\src\vm\wren_aot.c">
+      <Filter>vm</Filter>
     </ClCompile>
     <ClCompile Include="..\..\src\vm\wren_compiler.c">
       <Filter>vm</Filter>

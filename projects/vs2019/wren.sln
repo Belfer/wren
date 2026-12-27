@@ -8,7 +8,24 @@ Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "wren_test", "wren_test.vcxp
 EndProject
 Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "wren", "wren.vcxproj", "{0143A07C-ED79-A10D-9666-8710827C1D0F}"
 EndProject
+Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "wren_aot", "wren_aot.vcxproj", "{E49E5189-D06B-AC94-F984-9A3CE5B0E122}"
+	ProjectSection(ProjectDependencies) = postProject
+		{0143A07C-ED79-A10D-9666-8710827C1D0F} = {0143A07C-ED79-A10D-9666-8710827C1D0F}
+	EndProjectSection
+EndProject
 Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "wren_shared", "wren_shared.vcxproj", "{579B47D4-C350-C0C9-4C45-BAA0B8F9B6CD}"
+EndProject
+Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "wren_test_aot", "wren_test_aot.vcxproj", "{C3AF0C34-2F70-886A-F8AA-D1E7642ACD46}"
+	ProjectSection(ProjectDependencies) = postProject
+		{0143A07C-ED79-A10D-9666-8710827C1D0F} = {0143A07C-ED79-A10D-9666-8710827C1D0F}
+		{E49E5189-D06B-AC94-F984-9A3CE5B0E122} = {E49E5189-D06B-AC94-F984-9A3CE5B0E122}
+	EndProjectSection
+EndProject
+Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "wren_test_aot_x64", "wren_test_aot_x64.vcxproj", "{E4F6CAC6-500D-C95C-9984-547E05DA99E4}"
+	ProjectSection(ProjectDependencies) = postProject
+		{0143A07C-ED79-A10D-9666-8710827C1D0F} = {0143A07C-ED79-A10D-9666-8710827C1D0F}
+		{E49E5189-D06B-AC94-F984-9A3CE5B0E122} = {E49E5189-D06B-AC94-F984-9A3CE5B0E122}
+	EndProjectSection
 EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
@@ -46,6 +63,18 @@ Global
 		{0143A07C-ED79-A10D-9666-8710827C1D0F}.Release|64bit.Build.0 = Release 64bit|x64
 		{0143A07C-ED79-A10D-9666-8710827C1D0F}.Release|64bit-no-nan-tagging.ActiveCfg = Release 64bit-no-nan-tagging|Win32
 		{0143A07C-ED79-A10D-9666-8710827C1D0F}.Release|64bit-no-nan-tagging.Build.0 = Release 64bit-no-nan-tagging|Win32
+		{E49E5189-D06B-AC94-F984-9A3CE5B0E122}.Debug|32bit.ActiveCfg = Debug 32bit|Win32
+		{E49E5189-D06B-AC94-F984-9A3CE5B0E122}.Debug|32bit.Build.0 = Debug 32bit|Win32
+		{E49E5189-D06B-AC94-F984-9A3CE5B0E122}.Debug|64bit.ActiveCfg = Debug 64bit|x64
+		{E49E5189-D06B-AC94-F984-9A3CE5B0E122}.Debug|64bit.Build.0 = Debug 64bit|x64
+		{E49E5189-D06B-AC94-F984-9A3CE5B0E122}.Debug|64bit-no-nan-tagging.ActiveCfg = Debug 64bit-no-nan-tagging|Win32
+		{E49E5189-D06B-AC94-F984-9A3CE5B0E122}.Debug|64bit-no-nan-tagging.Build.0 = Debug 64bit-no-nan-tagging|Win32
+		{E49E5189-D06B-AC94-F984-9A3CE5B0E122}.Release|32bit.ActiveCfg = Release 32bit|Win32
+		{E49E5189-D06B-AC94-F984-9A3CE5B0E122}.Release|32bit.Build.0 = Release 32bit|Win32
+		{E49E5189-D06B-AC94-F984-9A3CE5B0E122}.Release|64bit.ActiveCfg = Release 64bit|x64
+		{E49E5189-D06B-AC94-F984-9A3CE5B0E122}.Release|64bit.Build.0 = Release 64bit|x64
+		{E49E5189-D06B-AC94-F984-9A3CE5B0E122}.Release|64bit-no-nan-tagging.ActiveCfg = Release 64bit-no-nan-tagging|Win32
+		{E49E5189-D06B-AC94-F984-9A3CE5B0E122}.Release|64bit-no-nan-tagging.Build.0 = Release 64bit-no-nan-tagging|Win32
 		{579B47D4-C350-C0C9-4C45-BAA0B8F9B6CD}.Debug|32bit.ActiveCfg = Debug 32bit|Win32
 		{579B47D4-C350-C0C9-4C45-BAA0B8F9B6CD}.Debug|32bit.Build.0 = Debug 32bit|Win32
 		{579B47D4-C350-C0C9-4C45-BAA0B8F9B6CD}.Debug|64bit.ActiveCfg = Debug 64bit|x64
@@ -58,6 +87,26 @@ Global
 		{579B47D4-C350-C0C9-4C45-BAA0B8F9B6CD}.Release|64bit.Build.0 = Release 64bit|x64
 		{579B47D4-C350-C0C9-4C45-BAA0B8F9B6CD}.Release|64bit-no-nan-tagging.ActiveCfg = Release 64bit-no-nan-tagging|Win32
 		{579B47D4-C350-C0C9-4C45-BAA0B8F9B6CD}.Release|64bit-no-nan-tagging.Build.0 = Release 64bit-no-nan-tagging|Win32
+		{C3AF0C34-2F70-886A-F8AA-D1E7642ACD46}.Debug|32bit.ActiveCfg = Debug 32bit|Win32
+		{C3AF0C34-2F70-886A-F8AA-D1E7642ACD46}.Debug|32bit.Build.0 = Debug 32bit|Win32
+		{C3AF0C34-2F70-886A-F8AA-D1E7642ACD46}.Debug|64bit.ActiveCfg = Debug 64bit|x64
+		{C3AF0C34-2F70-886A-F8AA-D1E7642ACD46}.Debug|64bit.Build.0 = Debug 64bit|x64
+		{C3AF0C34-2F70-886A-F8AA-D1E7642ACD46}.Debug|64bit-no-nan-tagging.ActiveCfg = Debug 64bit-no-nan-tagging|Win32
+		{C3AF0C34-2F70-886A-F8AA-D1E7642ACD46}.Debug|64bit-no-nan-tagging.Build.0 = Debug 64bit-no-nan-tagging|Win32
+		{C3AF0C34-2F70-886A-F8AA-D1E7642ACD46}.Release|32bit.ActiveCfg = Release 32bit|Win32
+		{C3AF0C34-2F70-886A-F8AA-D1E7642ACD46}.Release|32bit.Build.0 = Release 32bit|Win32
+		{C3AF0C34-2F70-886A-F8AA-D1E7642ACD46}.Release|64bit.ActiveCfg = Release 64bit|x64
+		{C3AF0C34-2F70-886A-F8AA-D1E7642ACD46}.Release|64bit.Build.0 = Release 64bit|x64
+		{C3AF0C34-2F70-886A-F8AA-D1E7642ACD46}.Release|64bit-no-nan-tagging.ActiveCfg = Release 64bit-no-nan-tagging|Win32
+		{C3AF0C34-2F70-886A-F8AA-D1E7642ACD46}.Release|64bit-no-nan-tagging.Build.0 = Release 64bit-no-nan-tagging|Win32
+		{E4F6CAC6-500D-C95C-9984-547E05DA99E4}.Debug|32bit.ActiveCfg = Debug 64bit|x64
+		{E4F6CAC6-500D-C95C-9984-547E05DA99E4}.Debug|64bit.ActiveCfg = Debug 64bit|x64
+		{E4F6CAC6-500D-C95C-9984-547E05DA99E4}.Debug|64bit.Build.0 = Debug 64bit|x64
+		{E4F6CAC6-500D-C95C-9984-547E05DA99E4}.Debug|64bit-no-nan-tagging.ActiveCfg = Debug 64bit|x64
+		{E4F6CAC6-500D-C95C-9984-547E05DA99E4}.Release|32bit.ActiveCfg = Release 64bit|x64
+		{E4F6CAC6-500D-C95C-9984-547E05DA99E4}.Release|64bit.ActiveCfg = Release 64bit|x64
+		{E4F6CAC6-500D-C95C-9984-547E05DA99E4}.Release|64bit.Build.0 = Release 64bit|x64
+		{E4F6CAC6-500D-C95C-9984-547E05DA99E4}.Release|64bit-no-nan-tagging.ActiveCfg = Release 64bit|x64
 	EndGlobalSection
 	GlobalSection(SolutionProperties) = preSolution
 		HideSolutionNode = FALSE

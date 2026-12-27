@@ -262,6 +262,13 @@ ObjFn* wrenNewFunction(WrenVM* vm, ObjModule* module, int maxSlots)
   fn->numUpvalues = 0;
   fn->arity = 0;
   fn->debug = debug;
+#if WREN_AOT
+  fn->aot = NULL;
+  fn->aotAccessor = 0;
+  fn->aotVariantOff = 0;
+  fn->aotCache = NULL;
+  fn->aotCacheCount = 0;
+#endif
   
   return fn;
 }
@@ -1115,6 +1122,18 @@ static void blackenFn(WrenVM* vm, ObjFn* fn)
   
   // The debug line number buffer.
   vm->bytesAllocated += sizeof(int) * fn->code.capacity;
+
+#if WREN_AOT
+  // Cached classes stay alive while the function does, so a freed class's
+  // address can never come back as a different class that matches the cache.
+  for (int i = 0; i < fn->aotCacheCount; i++)
+  {
+    wrenGrayObj(vm, (Obj*)fn->aotCache[i].classObj);
+    wrenGrayObj(vm, (Obj*)fn->aotCache[i].closure);
+    wrenGrayObj(vm, (Obj*)fn->aotCache[i].foreignClass);
+  }
+  vm->bytesAllocated += sizeof(WrenAotCallCache) * fn->aotCacheCount;
+#endif
   // TODO: What about the function name?
 }
 
@@ -1328,6 +1347,9 @@ void wrenFreeObj(WrenVM* vm, Obj* obj)
     case OBJ_FN:
     {
       ObjFn* fn = (ObjFn*)obj;
+#if WREN_AOT
+      DEALLOCATE(vm, fn->aotCache);
+#endif
       wrenValueBufferClear(vm, &fn->constants);
       wrenByteBufferClear(vm, &fn->code);
       wrenIntBufferClear(vm, &fn->debug->sourceLines);

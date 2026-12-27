@@ -25,6 +25,9 @@ WrenForeignMethodFn APITest_bindForeignMethod(
   method = callCallsForeignBindMethod(fullName);
   if (method != NULL) return method;
 
+  method = debuggerBindMethod(fullName);
+  if (method != NULL) return method;
+
   method = errorBindMethod(fullName);
   if (method != NULL) return method;
 
@@ -92,6 +95,10 @@ int APITest_Run(WrenVM* vm, const char* inTestName)
   else if (strstr(inTestName, "/call_calls_foreign.wren") != NULL)
   {
     return callCallsForeignRunTests(vm);
+  }
+  else if (strstr(inTestName, "/debugger.wren") != NULL)
+  {
+    return debuggerRunTests(vm);
   }
   else if (strstr(inTestName, "/call_wren_call_root.wren") != NULL)
   {

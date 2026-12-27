@@ -381,6 +381,33 @@ WREN_API bool wrenDebugIsSuspended(WrenVM* vm);
 // Continues a suspended call where it stopped. Returns like wrenCall().
 WREN_API WrenInterpretResult wrenDebugResume(WrenVM* vm);
 
+// Ahead-of-time compiled code ------------------------------------------------
+//
+// A module record made by the wren_aot tool. Registering it lets the VM attach
+// native code to the functions of that module when it compiles source that
+// matches the source the record was built from. Modules that do not match run
+// interpreted as usual. The record must outlive the VM.
+typedef struct WrenAotModule WrenAotModule;
+
+typedef struct
+{
+  int modulesAttached;    // modules whose functions got native code
+  int functionsAttached;  // functions that got native code
+  int modulesRejected;    // source-hash matches that failed the shape check
+  unsigned long long nativeEntries;        // times the VM entered native code
+  unsigned long long interpreterFallbacks; // times native code handed a frame back
+  unsigned long long directCalls;          // native-to-native calls that skipped the loop
+  unsigned long long accessorCalls;        // getter/setter calls done without a frame
+  unsigned long long quickCalls;           // core primitives done by a quick helper
+  unsigned long long cachedCalls;          // calls run through a call site cache hit
+  unsigned long long variantCalls;         // calls run by an unboxed variant
+  unsigned long long inlineCalls;          // calls run inline at the call site
+  unsigned long long inlineBails;          // inline calls that pushed the frame part way
+} WrenAotStats;
+
+WREN_API void wrenAotRegister(WrenVM* vm, const WrenAotModule* module);
+WREN_API void wrenAotGetStats(WrenVM* vm, WrenAotStats* stats);
+
 // Releases the reference stored in [handle]. After calling this, [handle] can
 // no longer be used.
 WREN_API void wrenReleaseHandle(WrenVM* vm, WrenHandle* handle);

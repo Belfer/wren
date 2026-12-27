@@ -1,0 +1,165 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project ToolsVersion="4.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup>
+    <Filter Include="build">
+      <UniqueIdentifier>{D5562E0F-416B-56C0-0AED-F91F76C052F1}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="build\aot_test">
+      <UniqueIdentifier>{4770534A-333E-4750-1CD2-B776083F23B5}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="test">
+      <UniqueIdentifier>{65689E7C-519F-9F0D-FA8B-8510E6A11B0F}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="test\api">
+      <UniqueIdentifier>{2E84D1FC-1A51-2C08-436A-1AB02F966196}</UniqueIdentifier>
+    </Filter>
+  </ItemGroup>
+  <ItemGroup>
+    <ClInclude Include="..\..\test\api\api_tests.h">
+      <Filter>test\api</Filter>
+    </ClInclude>
+    <ClInclude Include="..\..\test\api\benchmark.h">
+      <Filter>test\api</Filter>
+    </ClInclude>
+    <ClInclude Include="..\..\test\api\call.h">
+      <Filter>test\api</Filter>
+    </ClInclude>
+    <ClInclude Include="..\..\test\api\call_calls_foreign.h">
+      <Filter>test\api</Filter>
+    </ClInclude>
+    <ClInclude Include="..\..\test\api\call_wren_call_root.h">
+      <Filter>test\api</Filter>
+    </ClInclude>
+    <ClInclude Include="..\..\test\api\debugger.h">
+      <Filter>test\api</Filter>
+    </ClInclude>
+    <ClInclude Include="..\..\test\api\error.h">
+      <Filter>test\api</Filter>
+    </ClInclude>
+    <ClInclude Include="..\..\test\api\foreign_class.h">
+      <Filter>test\api</Filter>
+    </ClInclude>
+    <ClInclude Include="..\..\test\api\get_variable.h">
+      <Filter>test\api</Filter>
+    </ClInclude>
+    <ClInclude Include="..\..\test\api\handle.h">
+      <Filter>test\api</Filter>
+    </ClInclude>
+    <ClInclude Include="..\..\test\api\lists.h">
+      <Filter>test\api</Filter>
+    </ClInclude>
+    <ClInclude Include="..\..\test\api\maps.h">
+      <Filter>test\api</Filter>
+    </ClInclude>
+    <ClInclude Include="..\..\test\api\new_vm.h">
+      <Filter>test\api</Filter>
+    </ClInclude>
+    <ClInclude Include="..\..\test\api\reset_stack_after_call_abort.h">
+      <Filter>test\api</Filter>
+    </ClInclude>
+    <ClInclude Include="..\..\test\api\reset_stack_after_foreign_construct.h">
+      <Filter>test\api</Filter>
+    </ClInclude>
+    <ClInclude Include="..\..\test\api\resolution.h">
+      <Filter>test\api</Filter>
+    </ClInclude>
+    <ClInclude Include="..\..\test\api\slots.h">
+      <Filter>test\api</Filter>
+    </ClInclude>
+    <ClInclude Include="..\..\test\api\user_data.h">
+      <Filter>test\api</Filter>
+    </ClInclude>
+    <ClInclude Include="..\..\test\test.h">
+      <Filter>test</Filter>
+    </ClInclude>
+  </ItemGroup>
+  <ItemGroup>
+    <ClCompile Include="..\..\build\aot_test\aot_tests.c">
+      <Filter>build\aot_test</Filter>
+    </ClCompile>
+    <ClCompile Include="..\..\build\aot_test\aot_tests_0.c">
+      <Filter>build\aot_test</Filter>
+    </ClCompile>
+    <ClCompile Include="..\..\build\aot_test\aot_tests_1.c">
+      <Filter>build\aot_test</Filter>
+    </ClCompile>
+    <ClCompile Include="..\..\build\aot_test\aot_tests_2.c">
+      <Filter>build\aot_test</Filter>
+    </ClCompile>
+    <ClCompile Include="..\..\build\aot_test\aot_tests_3.c">
+      <Filter>build\aot_test</Filter>
+    </ClCompile>
+    <ClCompile Include="..\..\build\aot_test\aot_tests_4.c">
+      <Filter>build\aot_test</Filter>
+    </ClCompile>
+    <ClCompile Include="..\..\build\aot_test\aot_tests_5.c">
+      <Filter>build\aot_test</Filter>
+    </ClCompile>
+    <ClCompile Include="..\..\build\aot_test\aot_tests_6.c">
+      <Filter>build\aot_test</Filter>
+    </ClCompile>
+    <ClCompile Include="..\..\build\aot_test\aot_tests_7.c">
+      <Filter>build\aot_test</Filter>
+    </ClCompile>
+    <ClCompile Include="..\..\test\api\api_tests.c">
+      <Filter>test\api</Filter>
+    </ClCompile>
+    <ClCompile Include="..\..\test\api\benchmark.c">
+      <Filter>test\api</Filter>
+    </ClCompile>
+    <ClCompile Include="..\..\test\api\call.c">
+      <Filter>test\api</Filter>
+    </ClCompile>
+    <ClCompile Include="..\..\test\api\call_calls_foreign.c">
+      <Filter>test\api</Filter>
+    </ClCompile>
+    <ClCompile Include="..\..\test\api\call_wren_call_root.c">
+      <Filter>test\api</Filter>
+    </ClCompile>
+    <ClCompile Include="..\..\test\api\debugger.c">
+      <Filter>test\api</Filter>
+    </ClCompile>
+    <ClCompile Include="..\..\test\api\error.c">
+      <Filter>test\api</Filter>
+    </ClCompile>
+    <ClCompile Include="..\..\test\api\foreign_class.c">
+      <Filter>test\api</Filter>
+    </ClCompile>
+    <ClCompile Include="..\..\test\api\get_variable.c">
+      <Filter>test\api</Filter>
+    </ClCompile>
+    <ClCompile Include="..\..\test\api\handle.c">
+      <Filter>test\api</Filter>
+    </ClCompile>
+    <ClCompile Include="..\..\test\api\lists.c">
+      <Filter>test\api</Filter>
+    </ClCompile>
+    <ClCompile Include="..\..\test\api\maps.c">
+      <Filter>test\api</Filter>
+    </ClCompile>
+    <ClCompile Include="..\..\test\api\new_vm.c">
+      <Filter>test\api</Filter>
+    </ClCompile>
+    <ClCompile Include="..\..\test\api\reset_stack_after_call_abort.c">
+      <Filter>test\api</Filter>
+    </ClCompile>
+    <ClCompile Include="..\..\test\api\reset_stack_after_foreign_construct.c">
+      <Filter>test\api</Filter>
+    </ClCompile>
+    <ClCompile Include="..\..\test\api\resolution.c">
+      <Filter>test\api</Filter>
+    </ClCompile>
+    <ClCompile Include="..\..\test\api\slots.c">
+      <Filter>test\api</Filter>
+    </ClCompile>
+    <ClCompile Include="..\..\test\api\user_data.c">
+      <Filter>test\api</Filter>
+    </ClCompile>
+    <ClCompile Include="..\..\test\main.c">
+      <Filter>test</Filter>
+    </ClCompile>
+    <ClCompile Include="..\..\test\test.c">
+      <Filter>test</Filter>
+    </ClCompile>
+  </ItemGroup>
+</Project>
