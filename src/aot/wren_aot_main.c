@@ -24,6 +24,7 @@
 #include "wren_aot_c.h"
 #include "wren_aot_ir.h"
 #include "wren_aot_types.h"
+#include "wren_aot_variant.h"
 #include "wren_aot_obj.h"
 #include "wren_aot_x64.h"
 #include "wren_aot_a64.h"
@@ -39,6 +40,7 @@ typedef struct
   bool dumpTypes;
   bool checkTypes;
   bool noUnbox;
+  bool noVariants;
   bool x64;   // --backend x64*: machine code in <output>.obj/.o, glue in <output>.c
   AotX64Target x64Target;
   bool a64;   // --backend a64: AArch64 machine code in <output>.o, glue in <output>.c
@@ -54,6 +56,7 @@ typedef struct
   int modulesSkipped;
   int functions;
   int functionsFailed;
+  int variants;
 } Totals;
 
 static void usage(void)
@@ -76,6 +79,8 @@ static void usage(void)
     "                    (aborts on a mismatch). For testing the analysis.\n"
     "  --no-unbox        C backend only: keep every value boxed (no doubles\n"
     "                    for proven Nums). For comparing.\n"
+    "  --no-variants     C backend only: no unboxed variants of numeric\n"
+    "                    functions. For comparing.\n"
     "  --verbose         Report functions that could not be compiled.\n");
 }
 
@@ -370,7 +375,18 @@ static bool compileModule(const Options* options, const char* path,
                      function.count <= 4000;
         WirTypes types;
         if (typed) wirInferTypes(&function, &wirOptions, &types);
-        aotEmitC(out, fnName, &function, typed ? &types : NULL, &cOptions);
+        WirVariant variant;
+        memset(&variant, 0, sizeof(variant));
+        if (!options->noVariants) wirFindVariant(&function, &wirOptions, &variant);
+        if (variant.ok) totals->variants++;
+        if (options->verbose && !options->noVariants)
+        {
+          fprintf(stderr, "%s fn %d (%s): %s\n", path, i,
+                  fns[i]->debug->name ? fns[i]->debug->name : "?",
+                  variant.ok ? "unboxed variant" : variant.reason);
+        }
+        aotEmitC(out, fnName, &function, typed ? &types : NULL, &variant, &cOptions);
+        if (variant.ok) wirFreeVariant(&variant);
         if (typed) wirFreeTypes(&types);
       }
       if (error != NULL)
@@ -499,6 +515,7 @@ int main(int argc, const char* argv[])
     else if (strcmp(arg, "--dump-types") == 0) options.dumpTypes = true;
     else if (strcmp(arg, "--check-types") == 0) options.checkTypes = true;
     else if (strcmp(arg, "--no-unbox") == 0) options.noUnbox = true;
+    else if (strcmp(arg, "--no-variants") == 0) options.noVariants = true;
     else if (strcmp(arg, "--verbose") == 0) options.verbose = true;
     else if (strcmp(arg, "--help") == 0 || strcmp(arg, "-h") == 0)
     {
@@ -623,6 +640,10 @@ int main(int argc, const char* argv[])
          "(%d left to the interpreter)\n",
          totals.modules, totals.modulesSkipped, totals.functions,
          totals.functionsFailed);
+  if (totals.variants > 0)
+  {
+    printf("wren_aot: %d functions with an unboxed variant\n", totals.variants);
+  }
 
   for (int c = 0; c < chunkCount; c++) aotBufferFree(&chunks[c]);
   aotBufferFree(&table);

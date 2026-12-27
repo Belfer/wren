@@ -54,6 +54,22 @@ void wirInferTypes(const WirFunction* function, const WirOptions* options,
                    WirTypes* result);
 void wirFreeTypes(WirTypes* types);
 
+// Guesses to analyse under (milestone 9d): the result is only valid where a
+// guard makes them true. Unlike everything wirInferTypes proves, these are
+// assumptions.
+typedef struct
+{
+  // Kinds of slots [0, entrySlots) on entry (receiver and parameters), or
+  // NULL for unknown.
+  const WirKind* entry;
+  int entrySlots;
+  // Per instruction: for a WIR_CALL, the kind of its result if nonzero.
+  const WirKind* callResults;
+} WirAssumptions;
+
+void wirInferTypesAssuming(const WirFunction* function, const WirOptions* options,
+                           const WirAssumptions* assume, WirTypes* result);
+
 // What slot [slot] can hold before instruction [index].
 static inline WirKind wirKindOf(const WirTypes* types, int index, int slot)
 {

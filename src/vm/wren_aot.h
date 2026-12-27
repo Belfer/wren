@@ -295,6 +295,27 @@ int wrenAotCallSite(WrenVM* vm, ObjFiber* fiber, Value* args, int numArgs,
       WREN_AOT_DEBUG_CHECK();                                                  \
     } while (false)
 
+// Unboxed variants (milestone 9d): a function made only of arithmetic and
+// calls to itself also gets a C function on doubles. The generic entry calls
+// it when the guard holds: the arguments are Nums, and each method the body
+// calls on `this` is, in the receiver's class, this very function.
+//
+// The variant gives up past this recursion depth (the C stack is smaller than
+// a fiber's), and the generic code runs the call instead. The body has no side
+// effects, so running it again is safe.
+#ifndef WREN_AOT_VARIANT_MAX_DEPTH
+  #define WREN_AOT_VARIANT_MAX_DEPTH 500
+#endif
+
+static inline bool wrenAotIsSelfMethod(WrenVM* vm, Value receiver, int symbol,
+                                       ObjFn* fn)
+{
+  ObjClass* classObj = wrenGetClassInline(vm, receiver);
+  if (symbol >= classObj->methods.count) return false;
+  Method* method = &classObj->methods.data[symbol];
+  return method->type == METHOD_BLOCK && method->as.closure->fn == fn;
+}
+
 #define WREN_AOT_CHECK_ERROR()                                                 \
     do { if (wrenHasError(fiber)) return WREN_AOT_ERROR; } while (false)
 

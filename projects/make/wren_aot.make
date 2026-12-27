@@ -117,6 +117,7 @@ OBJECTS += $(OBJDIR)/wren_aot_layout.o
 OBJECTS += $(OBJDIR)/wren_aot_main.o
 OBJECTS += $(OBJDIR)/wren_aot_obj.o
 OBJECTS += $(OBJDIR)/wren_aot_types.o
+OBJECTS += $(OBJDIR)/wren_aot_variant.o
 OBJECTS += $(OBJDIR)/wren_aot_x64.o
 
 # Rules
@@ -198,6 +199,9 @@ $(OBJDIR)/wren_aot_obj.o: ../../src/aot/wren_aot_obj.c
 	@echo $(notdir $<)
 	$(SILENT) $(CC) $(ALL_CFLAGS) $(FORCE_INCLUDE) -o "$@" -MF "$(@:%.o=%.d)" -c "$<"
 $(OBJDIR)/wren_aot_types.o: ../../src/aot/wren_aot_types.c
+	@echo $(notdir $<)
+	$(SILENT) $(CC) $(ALL_CFLAGS) $(FORCE_INCLUDE) -o "$@" -MF "$(@:%.o=%.d)" -c "$<"
+$(OBJDIR)/wren_aot_variant.o: ../../src/aot/wren_aot_variant.c
 	@echo $(notdir $<)
 	$(SILENT) $(CC) $(ALL_CFLAGS) $(FORCE_INCLUDE) -o "$@" -MF "$(@:%.o=%.d)" -c "$<"
 $(OBJDIR)/wren_aot_x64.o: ../../src/aot/wren_aot_x64.c

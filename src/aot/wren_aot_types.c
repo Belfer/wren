@@ -165,6 +165,7 @@ typedef struct
   bool* queued;
   int worklistCount;
   State scratch;     // For the taken side of a branch.
+  const WirAssumptions* assume;
   WirTypes* out;
 } Context;
 
@@ -309,6 +310,11 @@ static void step(Context* c, int index, State* s)
       WirKind receiver = s->kinds[inst->base];
       WirKind arg = inst->argc > 1 ? s->kinds[inst->base + 1] : 0;
       WirKind result = callResult(receiver, arg, methodName(c, inst));
+      if (c->assume != NULL && c->assume->callResults != NULL &&
+          c->assume->callResults[index] != 0)
+      {
+        result = c->assume->callResults[index];
+      }
       for (int i = inst->base; i < slots; i++) setSlot(s, slots, i, 0);
       setSlot(s, slots, inst->base, result);
       killCaptured(c, s, inst->base);
@@ -412,6 +418,12 @@ static void findCaptured(const WirFunction* f, bool* captured, int slots)
 void wirInferTypes(const WirFunction* f, const WirOptions* options,
                    WirTypes* result)
 {
+  wirInferTypesAssuming(f, options, NULL, result);
+}
+
+void wirInferTypesAssuming(const WirFunction* f, const WirOptions* options,
+                           const WirAssumptions* assume, WirTypes* result)
+{
   memset(result, 0, sizeof(*result));
 
   // Slots in use: every instruction's depth, plus the one a push writes.
@@ -433,6 +445,7 @@ void wirInferTypes(const WirFunction* f, const WirOptions* options,
   c.options = options;
   c.slots = slots;
   c.out = result;
+  c.assume = assume;
   c.indexAt = (int*)malloc(sizeof(int) * (f->fn->code.count + 1));
   for (int i = 0; i <= f->fn->code.count; i++) c.indexAt[i] = -1;
   for (int i = 0; i < f->count; i++) c.indexAt[f->insts[i].offset] = i;
@@ -449,6 +462,10 @@ void wirInferTypes(const WirFunction* f, const WirOptions* options,
   // On entry the receiver and parameters are unknown.
   State s = { kinds, copyOf };
   for (int i = 0; i < slots; i++) { kinds[i] = WIR_KIND_ANY; copyOf[i] = -1; }
+  if (assume != NULL && assume->entry != NULL)
+  {
+    for (int i = 0; i < assume->entrySlots && i < slots; i++) kinds[i] = assume->entry[i];
+  }
   flowTo(&c, 0, &s);
 
   while (c.worklistCount > 0)

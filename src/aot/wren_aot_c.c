@@ -371,6 +371,8 @@ static void emitNumCall(Emitter* e, int index)
   }
 }
 
+static void doubleLiteral(double value, char* out, int size);
+
 static void emitConstant(Emitter* e, int index)
 {
   const WirInst* inst = &e->function->insts[index];
@@ -378,11 +380,8 @@ static void emitConstant(Emitter* e, int index)
   if (e->unbox && IS_NUM(constant) && isfinite(AS_NUM(constant)) &&
       wantUnboxed(e, index, inst->dst))
   {
-    // %.17g gives back the same double; it needs a '.' or exponent to be a
-    // double literal.
     char literal[64];
-    snprintf(literal, sizeof(literal), "%.17g", AS_NUM(constant));
-    if (strpbrk(literal, ".e") == NULL) strcat(literal, ".0");
+    doubleLiteral(AS_NUM(constant), literal, sizeof(literal));
     aotBufferPrintf(e->out, "  N%d = %s;\n", inst->dst, literal);
     wrote(e, inst->dst, true);
     return;
@@ -733,9 +732,202 @@ static bool factMayChange(const WirFunction* function, const WirTypes* types,
   }
 }
 
-void aotEmitC(AotBuffer* out, const char* name, const WirFunction* function,
-              const WirTypes* types, const AotCOptions* options)
+// A double literal for a finite constant: %.17g gives back the same double, and
+// needs a '.' or exponent to be a double literal.
+static void doubleLiteral(double value, char* out, int size)
 {
+  if (!isfinite(value))
+  {
+    snprintf(out, size, "%s", value > 0 ? "HUGE_VAL" : "-HUGE_VAL");
+    return;
+  }
+  snprintf(out, size, "%.17g", value);
+  if (strpbrk(out, ".e") == NULL) strcat(out, ".0");
+}
+
+// The unboxed variant: parameters and every slot are doubles, `this` and its
+// copies have no representation (they are only receivers of self calls), and
+// a self call is a C call. See wren_aot_variant.h.
+static void emitVariant(AotBuffer* out, const char* name,
+                        const WirFunction* f, const WirVariant* v)
+{
+  const WirTypes* types = &v->types;
+  int slots = types->slots;
+
+  aotBufferPrintf(out, "static double %s_v(", name);
+  for (int a = 1; a <= v->arity; a++) aotBufferPrintf(out, "double N%d, ", a);
+  aotBufferPrintf(out, "int depth, bool* bail)\n{\n");
+
+  bool* declared = (bool*)calloc(slots + 1, sizeof(bool));
+  for (int a = 0; a <= v->arity && a < slots; a++) declared[a] = true;
+  for (int i = 0; i < f->count; i++)
+  {
+    const WirInst* inst = &f->insts[i];
+    int dst = -1;
+    if (inst->op == WIR_CONSTANT) dst = inst->dst;
+    else if (inst->op == WIR_MOVE && !v->isSelf[i * slots + inst->src]) dst = inst->dst;
+    else if (inst->op == WIR_CALL) dst = inst->base;
+    if (dst >= 0 && dst < slots && !declared[dst])
+    {
+      aotBufferPrintf(out, "  double N%d = 0;\n", dst);
+      declared[dst] = true;
+    }
+  }
+  free(declared);
+
+  aotBufferPrintf(out,
+                  "  if (depth > WREN_AOT_VARIANT_MAX_DEPTH)\n"
+                  "  {\n"
+                  "    *bail = true;\n"
+                  "    return 0;\n"
+                  "  }\n");
+
+  for (int i = 0; i < f->count; i++)
+  {
+    const WirInst* inst = &f->insts[i];
+    if (inst->isTarget) aotBufferPrintf(out, "L%d:;\n", inst->offset);
+
+    bool live = false;
+    for (int s = 0; s < inst->depth && s < slots; s++)
+    {
+      if (wirKindOf(types, i, s) != 0) live = true;
+    }
+    if (!live) continue;
+
+    char literal[64];
+    switch (inst->op)
+    {
+      case WIR_CONSTANT:
+        doubleLiteral(AS_NUM(f->fn->constants.data[inst->index]), literal,
+                      sizeof(literal));
+        aotBufferPrintf(out, "  N%d = %s;\n", inst->dst, literal);
+        break;
+
+      case WIR_MOVE:
+        if (!v->isSelf[i * slots + inst->src])
+        {
+          aotBufferPrintf(out, "  N%d = N%d;\n", inst->dst, inst->src);
+        }
+        break;
+
+      case WIR_JUMP:
+        aotBufferPrintf(out, "  goto L%d;\n", inst->target);
+        break;
+
+      case WIR_JUMP_IF_FALSY:
+        // A Num is never falsy.
+        break;
+
+      case WIR_JUMP_IF_TRUTHY:
+        aotBufferPrintf(out, "  goto L%d;\n", inst->target);
+        break;
+
+      case WIR_CALL:
+        if (inst->numOp != WIR_NUM_NONE)
+        {
+          if (inst->argc == 2)
+          {
+            aotBufferPrintf(out, "  {\n  double x = N%d, y = N%d;\n",
+                            inst->base, inst->base + 1);
+          }
+          else
+          {
+            aotBufferPrintf(out, "  {\n  double x = N%d;\n", inst->base);
+          }
+          if (inst->fusedBranch)
+          {
+            const WirInst* jump = inst + 1;
+            aotBufferPrintf(out, "  if (%s(%s)) goto L%d;\n  goto L%d;\n  }\n",
+                            jump->op == WIR_JUMP_IF_FALSY ? "!" : "",
+                            numCondition(inst->numOp), jump->target,
+                            inst[2].offset);
+            // The jump is done.
+            i++;
+          }
+          else
+          {
+            aotBufferPrintf(out, "  N%d = %s;\n  }\n", inst->base,
+                            numExpression(inst->numOp));
+          }
+          break;
+        }
+        aotBufferPrintf(out, "  N%d = %s_v(", inst->base, name);
+        for (int a = 1; a < inst->argc; a++)
+        {
+          aotBufferPrintf(out, "N%d, ", inst->base + a);
+        }
+        aotBufferPrintf(out, "depth + 1, bail);\n  if (*bail) return 0;\n");
+        break;
+
+      case WIR_RETURN:
+        aotBufferPrintf(out, "  return N%d;\n", inst->src);
+        break;
+
+      default:
+        break;
+    }
+  }
+
+  aotBufferPrintf(out, "  return 0;\n}\n\n");
+}
+
+// At the generic entry (offset 0): if the guesses hold, the variant does the
+// whole call. A variant that gave up (too deep) is not tried again for this
+// function: the generic code below it would only call it again one level
+// down.
+static void emitVariantGuard(AotBuffer* out, const char* name,
+                             const WirFunction* f, const WirVariant* v)
+{
+  aotBufferPrintf(out, "      if (!%s_off", name);
+  for (int a = 1; a <= v->arity; a++) aotBufferPrintf(out, " && IS_NUM(S[%d])", a);
+
+  // One check per method name the body calls on `this`.
+  const uint8_t* code = f->fn->code.data;
+  for (int i = 0; i < f->count; i++)
+  {
+    if (!v->selfCall[i]) continue;
+    int operand = f->insts[i].operand;
+    bool seen = false;
+    for (int j = 0; j < i; j++)
+    {
+      int other = f->insts[j].operand;
+      if (v->selfCall[j] && code[other] == code[operand] &&
+          code[other + 1] == code[operand + 1])
+      {
+        seen = true;
+      }
+    }
+    if (seen) continue;
+    aotBufferPrintf(out, " &&\n          wrenAotIsSelfMethod(vm, S[0], WREN_AOT_U16(%d), fn)",
+                    operand);
+  }
+  aotBufferPrintf(out,
+                  ")\n"
+                  "      {\n"
+                  "        bool bail_ = false;\n"
+                  "        double result_ = %s_v(", name);
+  for (int a = 1; a <= v->arity; a++) aotBufferPrintf(out, "AS_NUM(S[%d]), ", a);
+  aotBufferPrintf(out,
+                  "0, &bail_);\n"
+                  "        if (!bail_)\n"
+                  "        {\n"
+                  "          vm->aotStats.variantCalls++;\n"
+                  "          WREN_AOT_RETURN_VALUE(NUM_VAL(result_));\n"
+                  "        }\n"
+                  "        %s_off = true;\n"
+                  "      }\n", name);
+}
+
+void aotEmitC(AotBuffer* out, const char* name, const WirFunction* function,
+              const WirTypes* types, const WirVariant* variant,
+              const AotCOptions* options)
+{
+  if (variant != NULL && variant->ok)
+  {
+    aotBufferPrintf(out, "static bool %s_off;\n", name);
+    emitVariant(out, name, function, variant);
+  }
+
   Emitter e;
   memset(&e, 0, sizeof(e));
   e.out = out;
@@ -795,6 +987,10 @@ void aotEmitC(AotBuffer* out, const char* name, const WirFunction* function,
     const WirInst* inst = &function->insts[i];
     if (!inst->isResume) continue;
     aotBufferPrintf(out, "    case %d:\n", inst->offset);
+    if (inst->offset == 0 && variant != NULL && variant->ok)
+    {
+      emitVariantGuard(out, name, function, variant);
+    }
     for (int s = 0; s < inst->depth && s < e.slots; s++)
     {
       if (!unboxable(&e, i, s)) continue;

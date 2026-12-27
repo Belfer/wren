@@ -1617,3 +1617,125 @@ over 9a and 9.3× over the interpreter.
 which also gives the loop variable to 9b. Then 9d (unboxed-argument variants
 with direct calls), which is what `fib` needs, since its hot value is a
 parameter.
+
+
+## 23. Milestone 9d, first step: unboxed variants of self-recursive functions
+
+This is the go/no-go test for milestone 9: 9a and 9b moved no benchmark, so
+9d went next (ahead of 9c) with a bar of `fib` at 10× the interpreter or
+better on the C backend. It reached 20×.
+
+### What it does
+
+`wren_aot_variant.c` looks for functions whose whole body is arithmetic on
+their parameters and calls to themselves:
+
+- Only constants that are Nums, moves, jumps, Num operators (a comparison
+  only when it feeds a branch directly), calls on `this` with the
+  function's own arity, and returns.
+- Analysed under guesses: the parameters are Nums, and every self call
+  returns a Num. `wirInferTypesAssuming` runs the 9a analysis with those
+  guesses. If every value the body uses is then a Num and every return is a
+  Num, the guesses are consistent (the return guess holds by induction on the
+  recursion depth).
+- Which slots hold `this` comes from a small dataflow of its own, so a call
+  is a self call only if its receiver is `this` on every path, and only if
+  it calls the function's own name (signature). The first version took any
+  call on `this` with the right arity; Gilded Sin showed that matches
+  forwarding methods like `toast_(text) { toast(text) }`, whose guard could
+  only fail.
+
+Such a function gets a second C function, `<name>_v(double, ..., int depth,
+bool* bail)`, in which every slot is a double, `this` has no representation,
+and a self call is a C call. `fib` comes out as the function written by hand
+for the ceiling test.
+
+The generic entry, at offset 0, guards it:
+
+```c
+case 0:
+  if (!f_off && IS_NUM(S[1]) &&
+      wrenAotIsSelfMethod(vm, S[0], WREN_AOT_U16(21), fn))
+  {
+    bool bail_ = false;
+    double result_ = f_v(AS_NUM(S[1]), 0, &bail_);
+    if (!bail_) { vm->aotStats.variantCalls++; WREN_AOT_RETURN_VALUE(NUM_VAL(result_)); }
+    f_off = true;
+  }
+  goto L0;
+```
+
+- `wrenAotIsSelfMethod` checks that the method the body calls on `this` is,
+  in the receiver's class, this very function. One check per method name,
+  read from the bytecode as always. A subclass that overrides the method
+  fails it, so its calls take the generic path. Classes can't change once
+  defined and `this` is the same all the way down the recursion, so one
+  check at the top covers every call inside.
+- The body has no side effects, no allocation and no other calls, so it
+  can't reach a handover point: no GC, no fiber switch, no debugger stop
+  (the line hook check at the entry still sends the frame to the
+  interpreter), no error (Num operators on Nums don't fail).
+- Past `WREN_AOT_VARIANT_MAX_DEPTH` (500) nested calls the variant gives up,
+  and the generic code runs the call from the start. That is safe because
+  the body has no side effects. The function's variant is then switched off
+  for good (a static flag in the generated code), so deep recursion doesn't
+  try the variant again at every level. 2,000 overflowed the 1 MB Windows
+  stack in Debug builds, where frames are much larger.
+- `WrenAotStats.variantCalls` counts calls a variant did (at the top level),
+  and `WREN_AOT_STATS=1` prints it.
+- `wren_aot --no-variants` turns it off; `--verbose` says for each function
+  why it has no variant.
+
+C backend only for now; x64 and a64 come with 9f.
+
+### How it was tested
+
+- New tests in `test/aot/variant/`: recursion past the depth limit (50,000
+  deep), arguments that aren't Nums (Strings, which then take the generic
+  path), a recursive method that a subclass overrides (the variant must not
+  run for the subclass receiver; the expected value tells the two apart),
+  and block functions with numeric bodies. `WREN_AOT_STATS` shows the
+  variant ran exactly where it should: once in `deep` (then the deep call
+  switched it off), for the base receiver only in `override`, and for the
+  Num calls only in `guard` and `fn`.
+- 894 of 894 on the interpreter, C and x64 runners: Windows Release and
+  Debug, Linux Release. 51 functions in the test build get a variant.
+- GC stress (Windows): the same nine known failures on all three runners.
+- AArch64 (cross-built, run under qemu): 894 of 894 on the C and a64
+  runners.
+- `util/aot_types.py`: 49 of 49; coverage unchanged (0 rejected, 27
+  fallbacks).
+
+### Speed
+
+Idle Linux machine, best of 5, ms:
+
+| benchmark       | interpreter | C, 9b | C, 9d | x64 |
+|-----------------|------------:|------:|------:|----:|
+| `fib`           |         266 |    73 |    13 |  83 |
+| `delta_blue`    |         168 |    76 |    67 |  71 |
+| `method_call`   |         120 |    65 |    65 |  65 |
+| `binary_trees`  |         284 |   172 |   175 | 152 |
+| `for`           |          97 |    41 |    38 |  41 |
+| `string_equals` |         241 |   147 |   153 | 143 |
+
+`fib` is 20× the interpreter, against 3.7× in 9b, and close to the ceiling
+test's 20× for "types, no optimizer". The compute-six geometric mean on C
+goes from about 2.1× to 2.9×; the goal is 4×. The others don't change: none
+of their hot functions is pure arithmetic. What they need:
+
+- `method_call` and `delta_blue`: small methods on fields, called through
+  `this` or another object. That is 9e, guarded inlining, plus field reads
+  under a class guard.
+- `binary_trees`: allocation; the ceiling test only reached 3×.
+- `for` and `string_equals`: the loop shape (9c) and core primitives.
+
+Gilded Sin, Gauntlet's demo game, as the real-game check: its 45 modules
+through the C backend (2,497 functions, all attached), 8 of them with a
+variant (`lerp`, `min`, `max`, `radians`, `degrees`, `mod` in its math
+module, and two small helpers). The game's own `--bench 10` flythrough,
+best of 3 alternating runs, "Scripts" ms per frame, interpreter vs C:
+Great Hall 0.74 vs 0.79, Crypt 0.89 vs 0.92, Bone Sanctum 0.84 vs 1.08,
+The Breach 0.95 vs 0.88. Run-to-run spread is 0.1 to 0.6 ms, so there is no
+measurable change, as on 26 December with the x64 backend: Wren's own work
+is about 0.14 ms of a frame, and the rest is calls into the engine.
