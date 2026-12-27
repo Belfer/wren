@@ -24,6 +24,20 @@ typedef struct
   int count;
 } AotCModule;
 
+// What the machine-code backends (x64, a64) specialize with (milestone 9f).
+// Any field may be NULL, and so may the whole struct: then they emit the
+// plain milestone 8 code.
+typedef struct
+{
+  // The type analysis of the function.
+  const WirTypes* types;
+  // Its unboxed variant, if it has one (variant->ok).
+  const WirVariant* variant;
+  // The module and this function's index in it, for inlining.
+  const AotCModule* module;
+  int self;
+} AotMachineOptions;
+
 typedef struct
 {
   // Check before each instruction that every slot holds what the type

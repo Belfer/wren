@@ -278,11 +278,7 @@ static void emitCallMacro(Emitter* e, const WirInst* inst, const char* indent)
   }
 }
 
-// Kinds whose class takes == and != from Object, which compares with
-// wrenValuesEqual. Core classes can't be subclassed or reopened, so these never
-// change.
-#define EQUALITY_KINDS ((WirKind)(WIR_KIND_BOOL | WIR_KIND_NULL | \
-                                  WIR_KIND_STRING | WIR_KIND_RANGE))
+#define EQUALITY_KINDS WIR_KIND_EQUALITY
 
 static bool isEqualityOp(WirNumOp op)
 {

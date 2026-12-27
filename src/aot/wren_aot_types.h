@@ -35,6 +35,12 @@ typedef uint8_t WirKind;
 #define WIR_KIND_BOOL   ((WirKind)(WIR_KIND_TRUE | WIR_KIND_FALSE))
 #define WIR_KIND_ANY    ((WirKind)0x7f)
 
+// Kinds whose class takes == and != from Object, which compares with
+// wrenValuesEqual. Core classes can't be subclassed or reopened, so these never
+// change.
+#define WIR_KIND_EQUALITY ((WirKind)(WIR_KIND_BOOL | WIR_KIND_NULL | \
+                                     WIR_KIND_STRING | WIR_KIND_RANGE))
+
 typedef struct
 {
   // Slots per instruction in [kinds].

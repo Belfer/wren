@@ -369,6 +369,29 @@ Value wrenAotQuickIteratorValue(WrenVM* vm, Value* args)
   return wrenAotQuickIteratorValueInline(vm, args);
 }
 
+// Bool, Null, String and Range take == and != from Object, which compares with
+// wrenValuesEqual, and can't be subclassed or reopened. Num has its own
+// operators (the machine code's fast path); anything else may define its own.
+static bool wrenAotTakesObjectEquality(Value value)
+{
+  return IS_BOOL(value) || IS_NULL(value) ||
+         (IS_OBJ(value) && (IS_STRING(value) || IS_RANGE(value)));
+}
+
+Value wrenAotQuickEqual(WrenVM* vm, Value* args)
+{
+  if (!wrenAotTakesObjectEquality(args[0])) return WREN_AOT_QUICK_MISS;
+  vm->aotStats.quickCalls++;
+  return BOOL_VAL(wrenValuesEqual(args[0], args[1]));
+}
+
+Value wrenAotQuickNotEqual(WrenVM* vm, Value* args)
+{
+  if (!wrenAotTakesObjectEquality(args[0])) return WREN_AOT_QUICK_MISS;
+  vm->aotStats.quickCalls++;
+  return BOOL_VAL(!wrenValuesEqual(args[0], args[1]));
+}
+
 // Bool's `!` flips it; Null's gives true; Num has Object's, which gives false.
 // None of the three can be subclassed or reopened. Anything else may define
 // its own `!`.

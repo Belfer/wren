@@ -11,6 +11,7 @@
 #include "wren_aot_buffer.h"
 #include "wren_aot_ir.h"
 #include "wren_aot_obj.h"
+#include "wren_aot_c.h"
 
 typedef enum
 {
@@ -26,7 +27,8 @@ typedef enum
 // Emits [function] as the global function [name] into [object]. Returns false,
 // with [*error] set, if the backend can't compile it.
 bool aotEmitX64(AotObject* object, AotX64Target target, const char* name,
-                const WirFunction* function, const char** error);
+                const WirFunction* function, const AotMachineOptions* options,
+                const char** error);
 
 // Adds what the object needs once every function is in it (the helper
 // thunks of AOT_X64_SYSV_TEST).

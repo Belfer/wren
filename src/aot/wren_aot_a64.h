@@ -12,11 +12,13 @@
 #include "wren_aot_buffer.h"
 #include "wren_aot_ir.h"
 #include "wren_aot_obj.h"
+#include "wren_aot_c.h"
 
 // Emits [function] as the global function [name] into [object]. Returns false,
 // with [*error] set, if the backend can't compile it.
 bool aotEmitA64(AotObject* object, const char* name,
-                const WirFunction* function, const char** error);
+                const WirFunction* function, const AotMachineOptions* options,
+                const char** error);
 
 // Writes C declarations that fail to compile unless the compiler targets
 // AArch64 Linux and the host's VM layout matches the generated code.

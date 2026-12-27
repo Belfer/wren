@@ -140,6 +140,8 @@ Value wrenAotQuickCount(WrenVM* vm, Value* args);           // count: List, Map
 Value wrenAotQuickIterate(WrenVM* vm, Value* args);         // iterate(_): List, Range
 Value wrenAotQuickIteratorValue(WrenVM* vm, Value* args);   // iteratorValue(_): List, Range
 Value wrenAotQuickNot(WrenVM* vm, Value* args);             // !: Bool, Null, Num
+Value wrenAotQuickEqual(WrenVM* vm, Value* args);           // ==(_): Bool, Null, String, Range
+Value wrenAotQuickNotEqual(WrenVM* vm, Value* args);        // !=(_): Bool, Null, String, Range
 
 // The bodies of the List and Range helpers, inline so that C-backend code,
 // which calls these, gets them inlined into its loops.

@@ -78,12 +78,12 @@ static void usage(void)
     "                    instruction's live slots to stdout.\n"
     "  --check-types     C backend only: check every proven type at run time\n"
     "                    (aborts on a mismatch). For testing the analysis.\n"
-    "  --no-unbox        C backend only: keep every value boxed (no doubles\n"
-    "                    for proven Nums). For comparing.\n"
-    "  --no-variants     C backend only: no unboxed variants of numeric\n"
-    "                    functions. For comparing.\n"
-    "  --no-inline       C backend only: no guarded inlining of small methods.\n"
-    "                    For comparing.\n"
+    "  --no-unbox        Don't use the type analysis: keep every value boxed,\n"
+    "                    and test operand types as milestone 8 did. For\n"
+    "                    comparing.\n"
+    "  --no-variants     No unboxed variants of numeric functions. For\n"
+    "                    comparing.\n"
+    "  --no-inline       No guarded inlining of small methods. For comparing.\n"
     "  --verbose         Report functions that could not be compiled.\n");
 }
 
@@ -388,9 +388,35 @@ static bool compileModule(const Options* options, const char* path,
       snprintf(fnName, sizeof(fnName), "%s_m%d_f%d", options->table,
                moduleIndex, i);
       const char* error = NULL;
+
+      // The type analysis drives unboxing, the checks and the machine code's
+      // fast paths. The checks roughly double a function's code, which is
+      // too much for C compilers on the few huge functions of test/limit, so
+      // those get none of it.
+      bool typed = (options->checkTypes || !options->noUnbox) &&
+                   function.count <= 4000;
+      WirTypes types;
+      if (typed) wirInferTypes(&function, &wirOptions, &types);
+      WirVariant variant;
+      memset(&variant, 0, sizeof(variant));
+      if (!options->noVariants) wirFindVariant(&function, &wirOptions, &variant);
+      if (variant.ok) totals->variants++;
+      if (options->verbose && !options->noVariants)
+      {
+        fprintf(stderr, "%s fn %d (%s): %s\n", path, i,
+                fns[i]->debug->name ? fns[i]->debug->name : "?",
+                variant.ok ? "unboxed variant" : variant.reason);
+      }
+
+      AotMachineOptions machine;
+      machine.types = typed ? &types : NULL;
+      machine.variant = variant.ok ? &variant : NULL;
+      machine.module = options->noInline ? NULL : &cModule;
+      machine.self = i;
+
       if (options->x64)
       {
-        if (aotEmitX64(object, options->x64Target, fnName, &function, &error))
+        if (aotEmitX64(object, options->x64Target, fnName, &function, &machine, &error))
         {
           aotBufferPrintf(out, "int %s(WrenVM* vm, ObjFiber* fiber, CallFrame* frame);\n",
                           fnName);
@@ -398,7 +424,7 @@ static bool compileModule(const Options* options, const char* path,
       }
       else if (options->a64)
       {
-        if (aotEmitA64(object, fnName, &function, &error))
+        if (aotEmitA64(object, fnName, &function, &machine, &error))
         {
           aotBufferPrintf(out, "int %s(WrenVM* vm, ObjFiber* fiber, CallFrame* frame);\n",
                           fnName);
@@ -406,32 +432,15 @@ static bool compileModule(const Options* options, const char* path,
       }
       else
       {
-        // The type analysis drives unboxing and the checks. The checks roughly
-        // double a function's code, which is too much for C compilers on the
-        // few huge functions of test/limit, so those get neither.
         AotCOptions cOptions;
         cOptions.checkTypes = options->checkTypes;
         cOptions.unbox = !options->noUnbox;
         cOptions.module = options->noInline ? NULL : &cModule;
         cOptions.self = i;
-        bool typed = (cOptions.checkTypes || cOptions.unbox) &&
-                     function.count <= 4000;
-        WirTypes types;
-        if (typed) wirInferTypes(&function, &wirOptions, &types);
-        WirVariant variant;
-        memset(&variant, 0, sizeof(variant));
-        if (!options->noVariants) wirFindVariant(&function, &wirOptions, &variant);
-        if (variant.ok) totals->variants++;
-        if (options->verbose && !options->noVariants)
-        {
-          fprintf(stderr, "%s fn %d (%s): %s\n", path, i,
-                  fns[i]->debug->name ? fns[i]->debug->name : "?",
-                  variant.ok ? "unboxed variant" : variant.reason);
-        }
         aotEmitC(out, fnName, &function, typed ? &types : NULL, &variant, &cOptions);
-        if (variant.ok) wirFreeVariant(&variant);
-        if (typed) wirFreeTypes(&types);
       }
+      if (variant.ok) wirFreeVariant(&variant);
+      if (typed) wirFreeTypes(&types);
       if (error != NULL)
       {
         totals->functionsFailed++;

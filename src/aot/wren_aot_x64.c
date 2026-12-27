@@ -113,6 +113,8 @@ typedef struct
   AotX64Target target;
   const Abi* abi;
   const WirFunction* function;
+  // What to specialize with (milestone 9f); never NULL here.
+  const AotMachineOptions* options;
 
   int* labels;        // Code position of each bytecode offset, or -1.
   Fixup* fixups;
@@ -536,16 +538,50 @@ static void callHelper(X64* x, const char* symbol, const Arg* args, int count)
 #define FIBER_ARG  arg(ARG_PINNED, x->abi->fiber)
 #define FRAME_ARG  arg(ARG_PINNED, x->abi->frame)
 
+// Type facts (milestone 9f) ------------------------------------------------------------
+
+// What the type analysis proves slot [slot] holds before [inst] runs, or
+// WIR_KIND_ANY without one. 0 means the code is unreachable.
+static WirKind kindAt(const X64* x, const WirInst* inst, int slot)
+{
+  const WirTypes* types = x->options->types;
+  if (types == NULL || slot >= types->slots) return WIR_KIND_ANY;
+  return wirKindOf(types, (int)(inst - x->function->insts), slot);
+}
+
+static bool knownNum(const X64* x, const WirInst* inst, int slot)
+{
+  return kindAt(x, inst, slot) == WIR_KIND_NUM;
+}
+
+// == or != on a receiver the analysis proves is never a Num and always of a
+// class that takes Object's operators.
+static bool knownObjectEquality(const X64* x, const WirInst* inst)
+{
+  if (inst->numOp != WIR_NUM_EQ && inst->numOp != WIR_NUM_NE) return false;
+  WirKind kind = kindAt(x, inst, inst->base);
+  return x->options->types != NULL && kind != 0 &&
+         (kind & ~WIR_KIND_EQUALITY) == 0;
+}
+
 // Instructions --------------------------------------------------------------------------
 
 // The fast path for a Num operator, ahead of the normal call. Returns false if
 // this backend has none for the operator (it then just makes the call).
-// Otherwise leaves a jump to patch to the end of the call in [*done].
+// Otherwise leaves a jump to patch to the end of the call in [*done]. Operands
+// the type analysis proves are Nums aren't tested; when none is tested,
+// [*total] is set and there is no slow path, so no call is needed.
 static bool emitNumFastPath(X64* x, const WirInst* inst, uint32_t* slow1,
-                            uint32_t* slow2, uint32_t* done)
+                            uint32_t* slow2, uint32_t* done, bool* total)
 {
   int receiver = inst->base;
+  *slow1 = 0;
   *slow2 = 0;
+  *done = 0;
+  bool check1 = !(inst->knownNum & 1) && !knownNum(x, inst, receiver);
+  bool check2 = inst->argc == 2 && !(inst->knownNum & 2) &&
+                !knownNum(x, inst, receiver + 1);
+  *total = !check1 && !check2;
 
   switch (inst->numOp)
   {
@@ -555,26 +591,30 @@ static bool emitNumFastPath(X64* x, const WirInst* inst, uint32_t* slow1,
       break;
 
     case WIR_NUM_NEG:
-      movImm(x, R10, VAL_QNAN);
       loadSlot(x, RAX, receiver);
-      *slow1 = jumpUnlessNum(x, RAX);
+      if (check1)
+      {
+        movImm(x, R10, VAL_QNAN);
+        *slow1 = jumpUnlessNum(x, RAX);
+      }
       movImm(x, RCX, VAL_SIGN);
       alu(x, 0x31, RAX, RCX);  // xor: flip the sign, as C's unary minus does.
       storeSlot(x, receiver, RAX);
-      *done = jmp(x);
+      if (!*total) *done = jmp(x);
       return true;
 
     default:
+      *total = false;
       // Bitwise operators and % stay calls: their C conversions and fmod are
       // the compiler's business, and the call gives exactly the core result.
       return false;
   }
 
-  movImm(x, R10, VAL_QNAN);
+  if (check1 || check2) movImm(x, R10, VAL_QNAN);
   loadSlot(x, RAX, receiver);
   loadSlot(x, RDX, receiver + 1);
-  *slow1 = (inst->knownNum & 1) ? 0 : jumpUnlessNum(x, RAX);
-  *slow2 = (inst->knownNum & 2) ? 0 : jumpUnlessNum(x, RDX);
+  *slow1 = check1 ? jumpUnlessNum(x, RAX) : 0;
+  *slow2 = check2 ? jumpUnlessNum(x, RDX) : 0;
   movqToXmm(x, XMM0, RAX);
   movqToXmm(x, XMM1, RDX);
 
@@ -666,8 +706,28 @@ static bool emitNumFastPath(X64* x, const WirInst* inst, uint32_t* slow1,
   }
 
   storeSlot(x, receiver, RAX);
-  *done = jmp(x);
+  if (!*total) *done = jmp(x);
   return true;
+}
+
+// == or != through wrenAotQuickEqual or wrenAotQuickNotEqual on a receiver
+// that takes Object's operators (see knownObjectEquality): a Bool for the
+// receiver slot, or a fused branch on it.
+static void emitObjectEquality(X64* x, const WirInst* inst)
+{
+  Arg args[2] = { VM_ARG, arg(ARG_SLOT_ADDR, inst->base) };
+  callHelper(x, inst->numOp == WIR_NUM_EQ ? "wrenAotQuickEqual"
+                                          : "wrenAotQuickNotEqual", args, 2);
+  if (inst->fusedBranch)
+  {
+    const WirInst* jump = inst + 1;
+    movImm(x, RCX, VAL_TRUE);
+    alu(x, 0x39, RAX, RCX);
+    jccLabel(x, jump->op == WIR_JUMP_IF_TRUTHY ? CC_E : CC_NE, jump->target);
+    jmpLabel(x, inst[2].offset);
+    return;
+  }
+  storeSlot(x, inst->base, RAX);
 }
 
 // A call site cache hit, inline: when the receiver is an object of the class
@@ -814,9 +874,25 @@ static uint32_t emitCachedCall(X64* x, const WirInst* inst)
 
 static void emitCall(X64* x, const WirInst* inst)
 {
+  if (inst->op == WIR_CALL && knownObjectEquality(x, inst))
+  {
+    emitObjectEquality(x, inst);
+    return;
+  }
+  if (inst->op == WIR_CALL && inst->quickOp == WIR_QUICK_ITERATOR_VALUE &&
+      kindAt(x, inst, inst->base) == WIR_KIND_RANGE)
+  {
+    // A Range's iteratorValue(_) is the iterator itself.
+    loadSlot(x, RAX, inst->base + 1);
+    storeSlot(x, inst->base, RAX);
+    return;
+  }
+
   uint32_t slow1 = 0, slow2 = 0, done = 0;
+  bool total = false;
   bool fast = inst->op == WIR_CALL && inst->numOp != WIR_NUM_NONE &&
-              emitNumFastPath(x, inst, &slow1, &slow2, &done);
+              emitNumFastPath(x, inst, &slow1, &slow2, &done, &total);
+  if (fast && total) return;
   if (fast)
   {
     if (slow1) patchHere(x, slow1);
@@ -824,12 +900,28 @@ static void emitCall(X64* x, const WirInst* inst)
   }
 
   // The quick helper first: it neither allocates nor changes frames, so it
-  // needs no saved ip, synced stack or reload.
+  // needs no saved ip, synced stack or reload. == and != that aren't on Nums
+  // try Object's operators the same way: a receiver that may be a Bool,
+  // Null, String or Range usually is one.
+  const char* quick = NULL;
+  if (inst->op == WIR_CALL && inst->quickOp != WIR_QUICK_NONE)
+  {
+    quick = wirQuickHelper(inst->quickOp);
+  }
+  else if (inst->op == WIR_CALL &&
+           (inst->numOp == WIR_NUM_EQ || inst->numOp == WIR_NUM_NE))
+  {
+    WirKind kind = kindAt(x, inst, inst->base);
+    if (kind == 0 || (kind & WIR_KIND_EQUALITY) != 0)
+    {
+      quick = inst->numOp == WIR_NUM_EQ ? "wrenAotQuickEqual" : "wrenAotQuickNotEqual";
+    }
+  }
   uint32_t quickDone = 0;
-  if (!fast && inst->op == WIR_CALL && inst->quickOp != WIR_QUICK_NONE)
+  if (quick != NULL)
   {
     Arg quickArgs[2] = { VM_ARG, arg(ARG_SLOT_ADDR, inst->base) };
-    callHelper(x, wirQuickHelper(inst->quickOp), quickArgs, 2);
+    callHelper(x, quick, quickArgs, 2);
     movImm(x, RCX, VAL_UNDEFINED);
     alu(x, 0x39, RAX, RCX);
     uint32_t miss = jcc(x, CC_E);
@@ -948,14 +1040,31 @@ static void emitInst(X64* x, const WirInst* inst)
 
     case WIR_JUMP_IF_FALSY:
     case WIR_JUMP_IF_TRUTHY:
+    {
+      // A value the analysis proves is never falsy (or always is) needs no
+      // test.
+      WirKind kind = kindAt(x, inst, inst->src);
+      const WirKind falsy = WIR_KIND_FALSE | WIR_KIND_NULL;
+      bool jumpIfFalsy = inst->op == WIR_JUMP_IF_FALSY;
+      if (x->options->types != NULL && kind != 0 && (kind & falsy) == 0)
+      {
+        if (!jumpIfFalsy) jmpLabel(x, inst->target);
+        break;
+      }
+      if (x->options->types != NULL && kind != 0 && (kind & ~falsy) == 0)
+      {
+        if (jumpIfFalsy) jmpLabel(x, inst->target);
+        break;
+      }
       // Falsy means null or false, which are NULL_VAL and NULL_VAL + 1
       // (checked in aotEmitX64): one unsigned compare.
       loadSlot(x, RAX, inst->src);
       movImm(x, RCX, VAL_NULL);
       alu(x, 0x29, RAX, RCX);   // sub
       cmpImm8(x, RAX, 1);
-      jccLabel(x, inst->op == WIR_JUMP_IF_FALSY ? CC_BE : CC_A, inst->target);
+      jccLabel(x, jumpIfFalsy ? CC_BE : CC_A, inst->target);
       break;
+    }
 
     case WIR_CALL:
     case WIR_SUPER:
@@ -1340,7 +1449,8 @@ static void emitEhFrame(X64* x, const Prolog* prolog, uint32_t start,
 }
 
 bool aotEmitX64(AotObject* object, AotX64Target target, const char* name,
-                const WirFunction* function, const char** error)
+                const WirFunction* function, const AotMachineOptions* options,
+                const char** error)
 {
   // Facts the generated code relies on.
   if (VAL_TRUE != VAL_FALSE + 1 || VAL_FALSE != VAL_NULL + 1)
@@ -1356,6 +1466,9 @@ bool aotEmitX64(AotObject* object, AotX64Target target, const char* name,
   x.target = target;
   x.abi = target == AOT_X64_WIN64 ? &win64 : &sysv;
   x.function = function;
+  AotMachineOptions noOptions;
+  memset(&noOptions, 0, sizeof(noOptions));
+  x.options = options != NULL ? options : &noOptions;
   const Abi* abi = x.abi;
 
   ObjFn* fn = function->fn;
@@ -1535,9 +1648,10 @@ void aotX64FinishObject(AotObject* object, AotX64Target target)
 #else // !WREN_NAN_TAGGING
 
 bool aotEmitX64(AotObject* object, AotX64Target target, const char* name,
-                const WirFunction* function, const char** error)
+                const WirFunction* function, const AotMachineOptions* options,
+                const char** error)
 {
-  (void)object; (void)target; (void)name; (void)function;
+  (void)object; (void)target; (void)name; (void)function; (void)options;
   *error = "wren_aot was built without WREN_NAN_TAGGING";
   return false;
 }
