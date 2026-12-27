@@ -2331,12 +2331,22 @@ int wrenAotCallFill(WrenVM* vm, ObjFiber* fiber, Value* args, int numArgs,
       cache->classObj = classObj;
       cache->closure = method->as.closure;
       cache->primitive = NULL;
+      cache->foreignClass = NULL;
     }
     else if (method->type == METHOD_PRIMITIVE)
     {
       cache->classObj = classObj;
       cache->closure = NULL;
       cache->primitive = method->as.primitive;
+      cache->foreignClass = NULL;
+    }
+    else if (method->type == METHOD_FOREIGN)
+    {
+      cache->classObj = NULL;
+      cache->closure = NULL;
+      cache->primitive = NULL;
+      cache->foreignClass = classObj;
+      cache->foreign = method->as.foreign;
     }
   }
   return aotCallMethod(vm, fiber, args, numArgs, method);

@@ -311,11 +311,18 @@ typedef struct
 // last called the site's method on, and that method: [closure] for a block
 // method with native code or a plain accessor, otherwise [primitive] for a
 // primitive. classObj is NULL when empty.
+//
+// A foreign method is kept apart, in [foreignClass] and [foreign], with
+// classObj NULL. The machine-code backends check only classObj inline, so
+// they miss and reach wrenAotCallCached, which takes the foreign case. At most
+// one of classObj and foreignClass is set.
 typedef struct sWrenAotCallCache
 {
   ObjClass* classObj;
   ObjClosure* closure;
   Primitive primitive;
+  ObjClass* foreignClass;
+  WrenForeignMethodFn foreign;
 } WrenAotCallCache;
 #endif
 

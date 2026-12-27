@@ -1118,6 +1118,7 @@ static void blackenFn(WrenVM* vm, ObjFn* fn)
   {
     wrenGrayObj(vm, (Obj*)fn->aotCache[i].classObj);
     wrenGrayObj(vm, (Obj*)fn->aotCache[i].closure);
+    wrenGrayObj(vm, (Obj*)fn->aotCache[i].foreignClass);
   }
   vm->bytesAllocated += sizeof(WrenAotCallCache) * fn->aotCacheCount;
 #endif

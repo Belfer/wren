@@ -370,12 +370,24 @@ Value wrenAotGetModuleVariable(WrenVM* vm, ObjModule* module, Value name);
 // A call through the site's cache. On a hit (the receiver is an object of the
 // cached class), a primitive is called directly, an accessor is done in place,
 // and a block method's frame is pushed and its native code called here, all
-// with no lookup. Anything else, and any case that needs more room, goes to
+// with no lookup. A foreign method, cached apart, is called as callForeign in
+// wren_vm.c does. Anything else, and any case that needs more room, goes to
 // wrenAotCallFill.
 static inline int wrenAotCallCached(WrenVM* vm, ObjFiber* fiber, Value* args,
                                     int numArgs, int symbol,
                                     WrenAotCallCache* cache)
 {
+  if (IS_OBJ(args[0]) && AS_OBJ(args[0])->classObj == cache->foreignClass &&
+      cache->foreignClass != NULL)
+  {
+    ASSERT(vm->apiStack == NULL, "Cannot already be in foreign call.");
+    vm->aotStats.cachedCalls++;
+    vm->apiStack = fiber->stackTop - numArgs;
+    cache->foreign(vm);
+    fiber->stackTop = vm->apiStack + 1;
+    vm->apiStack = NULL;
+    return wrenHasError(fiber) ? WREN_AOT_ERROR : WREN_AOT_CONTINUE;
+  }
   if (IS_OBJ(args[0]) && AS_OBJ(args[0])->classObj == cache->classObj &&
       !vm->debugLineHook)
   {

@@ -1951,3 +1951,50 @@ including the level loads) shows why the game doesn't move:
   plus a linear search of the module's variables) each time a binding
   returns a foreign object, though the class handle is already cached. That
   is a Gauntlet-side fix, for both builds.
+
+## 26. Milestone 9: foreign methods in the call cache
+
+The profile in section 25 showed every call from native code into an engine
+(foreign) method missing the call site cache: 1.1 million per Gilded Sin
+run, each paying for `wrenAotCallFill`'s lookup. The cache now holds them.
+
+### What it does
+
+- `WrenAotCallCache` gains `foreignClass` and `foreign`. A site whose method
+  is foreign stores the receiver's class there and leaves `classObj` NULL;
+  any other fill clears `foreignClass`. At most one of the two is set.
+- `wrenAotCallCached` checks `foreignClass` first and, on a hit, calls the
+  foreign function as `callForeign` does (API stack, result slot, error
+  check), with no lookup. Foreign methods have no line of their own, so the
+  debugger's line hook doesn't matter here, as in the interpreter.
+- The machine-code backends compare only `classObj` inline, so a foreign
+  site misses there and reaches `wrenAotCallSite`, the out-of-line
+  `wrenAotCallCached`, which takes the foreign case. Their code is
+  unchanged. The layout check covers the larger struct.
+- The GC marks `foreignClass` with the cache's other objects.
+
+### How it was tested
+
+- New test `test/api/aot_foreign_cache.wren`: one site seeing a foreign
+  class, then a Wren class with the same methods, then the foreign class
+  again; a static foreign method; a foreign method aborting its fiber from
+  a warm site three times, then the site used again.
+- 901 of 901 on the interpreter, C and x64 runners: Windows Release and
+  Debug, Linux Release. GC stress (Windows): the same nine failures on all
+  three runners, the interpreter included (the eight known ones and the
+  flaky `call_wren_call_root`).
+- AArch64 (cross-built, run under qemu): 901 of 901 on the C and a64
+  runners.
+
+### Speed
+
+Gilded Sin: cache fills for foreign methods fall from 1.1 million to 710 per
+`--bench 20` run, and cached calls rise from 1.4 to 2.5 million. Profiled,
+Wren's own time over the run is now 177.7 ms in C against the interpreter's
+177.5 (it was 195 against 175). C's native code takes 76 ms where
+`runInterpreter` takes 103, and the rest is shared VM and engine glue
+(symbol table lookups, libc, string formatting). "Scripts" per frame, best of 3
+alternating runs, interpreter vs C: Great Hall 0.74 vs 0.75, Crypt 0.88 vs
+1.01, Bone Sanctum 0.96 vs 0.95, The Breach 0.94 vs 0.88. Level, within the
+noise. This removes the AOT's small deficit on the game. It doesn't make
+the game faster, because Wren's own code is about 0.2 ms of a frame.
