@@ -1641,7 +1641,7 @@ their parameters and calls to themselves:
 - Which slots hold `this` comes from a small dataflow of its own, so a call
   is a self call only if its receiver is `this` on every path, and only if
   it calls the function's own name (signature). The first version took any
-  call on `this` with the right arity; Gilded Sin showed that matches
+  call on `this` with the right arity; a real game showed that matches
   forwarding methods like `toast_(text) { toast(text) }`, whose guard could
   only fail.
 
@@ -1730,13 +1730,13 @@ of their hot functions is pure arithmetic. What they need:
 - `binary_trees`: allocation; the ceiling test only reached 3×.
 - `for` and `string_equals`: the loop shape (9c) and core primitives.
 
-Gilded Sin, Gauntlet's demo game, as the real-game check: its 45 modules
-through the C backend (2,497 functions, all attached), 8 of them with a
-variant (`lerp`, `min`, `max`, `radians`, `degrees`, `mod` in its math
+A real game workload (a 3D game on the Gauntlet engine) as the check:
+its 45 modules through the C backend (2,497 functions, all attached), 8 of
+them with a variant (`lerp`, `min`, `max`, `radians`, `degrees`, `mod` in its math
 module, and two small helpers). The game's own `--bench 10` flythrough,
 best of 3 alternating runs, "Scripts" ms per frame, interpreter vs C:
-Great Hall 0.74 vs 0.79, Crypt 0.89 vs 0.92, Bone Sanctum 0.84 vs 1.08,
-The Breach 0.95 vs 0.88. Run-to-run spread is 0.1 to 0.6 ms, so there is no
+scene 1: 0.74 vs 0.79, scene 2: 0.89 vs 0.92, scene 3: 0.84 vs 1.08,
+scene 4: 0.95 vs 0.88. Run-to-run spread is 0.1 to 0.6 ms, so there is no
 measurable change, as on 26 December with the x64 backend: Wren's own work
 is about 0.14 ms of a frame, and the rest is calls into the engine.
 
@@ -1778,7 +1778,7 @@ IA150:;                                      // where an inline return goes
 - And only methods with at least one path to a `return` that reaches no
   call: on a path with a call the frame gets made anyway, at a slightly
   higher cost than a plain call. The first version inlined those too;
-  in Gilded Sin half of all inline calls then bailed, many of them methods
+  in the real game half of all inline calls then bailed, many of them methods
   that call into the engine straight away. With the rule, a third bail, and
   `delta_blue`'s bails went from 201,462 to 318 with no loss of speed.
 - The body runs on the callee's slots (`IV`, at the call's base), reads
@@ -1842,11 +1842,11 @@ Idle Linux machine, best of 5, ms. "9d" is the same build with
 section 23 is the quick `!`, which both builds have. The compute-six
 geometric mean on C is now about 3.2× (goal 4×).
 
-Gilded Sin (C backend; 1,424 inlined call sites in its 45 modules; binary
+The real game (C backend; 1,424 inlined call sites in its 45 modules; binary
 22.5 to 22.9 MB, the generated C 10.6 to 12.0 MB): about 177,000 inline
 calls per `--bench 10` run, a third of them bailing. Best of 3 alternating
-runs, "Scripts" ms per frame, interpreter vs C: Great Hall 0.70 vs 0.75,
-Crypt 0.94 vs 0.96, Bone Sanctum 0.95 vs 0.97, The Breach 0.91 vs 0.94.
+runs, "Scripts" ms per frame, interpreter vs C: scene 1: 0.70 vs 0.75,
+scene 2: 0.94 vs 0.96, scene 3: 0.95 vs 0.97, scene 4: 0.91 vs 0.94.
 Each difference is inside the noise, but the AOT build has come out a
 little behind in nearly every area of every run since 26 December (x64,
 9d, 9e), so it may really be about 3% slower on this game's script time.
@@ -1915,16 +1915,16 @@ counted loop (`for (i in 0...10000000) s = s + i` in a function) takes
 mean on C is about 4.2×, past the milestone's 4× goal. x64 is still at the
 milestone 8 level (about 2.2×) until these steps are ported (9f).
 
-Gilded Sin (C backend, regenerated; still 8 variants): best of 3 alternating
-runs, "Scripts" ms per frame, interpreter vs C: Great Hall 0.75 vs 0.78,
-Crypt 0.93 vs 1.02, Bone Sanctum 0.95 vs 0.95, The Breach 0.89 vs 0.90.
+The real game (C backend, regenerated; still 8 variants): best of 3 alternating
+runs, "Scripts" ms per frame, interpreter vs C: scene 1: 0.75 vs 0.78,
+scene 2: 0.93 vs 1.02, scene 3: 0.95 vs 0.95, scene 4: 0.89 vs 0.90.
 No gain, as with 9d and 9e. The game's script time (under 1 ms of each
 frame) most likely goes to engine calls, allocation and dynamic dispatch on
 objects. The
 benchmark-shaped wins (arithmetic, recursion, string compares, counted
 loops) barely show up there.
 
-### Where Gilded Sin's script time goes
+### Where a real game's script time goes
 
 A profile on the Linux machine (main-thread CPU sampled every 0.25 ms, with
 Gauntlet's built-in sampler; one `--bench 20` run each, about 830 frames
@@ -1955,8 +1955,8 @@ including the level loads) shows why the game doesn't move:
 ## 26. Milestone 9: foreign methods in the call cache
 
 The profile in section 25 showed every call from native code into an engine
-(foreign) method missing the call site cache: 1.1 million per Gilded Sin
-run, each paying for `wrenAotCallFill`'s lookup. The cache now holds them.
+(foreign) method missing the call site cache: 1.1 million per run
+of the real game, each paying for `wrenAotCallFill`'s lookup. The cache now holds them.
 
 ### What it does
 
@@ -1988,13 +1988,13 @@ run, each paying for `wrenAotCallFill`'s lookup. The cache now holds them.
 
 ### Speed
 
-Gilded Sin: cache fills for foreign methods fall from 1.1 million to 710 per
+The real game: cache fills for foreign methods fall from 1.1 million to 710 per
 `--bench 20` run, and cached calls rise from 1.4 to 2.5 million. Profiled,
 Wren's own time over the run is now 177.7 ms in C against the interpreter's
 177.5 (it was 195 against 175). C's native code takes 76 ms where
 `runInterpreter` takes 103, and the rest is shared VM and engine glue
 (symbol table lookups, libc, string formatting). "Scripts" per frame, best of 3
-alternating runs, interpreter vs C: Great Hall 0.74 vs 0.75, Crypt 0.88 vs
-1.01, Bone Sanctum 0.96 vs 0.95, The Breach 0.94 vs 0.88. Level, within the
+alternating runs, interpreter vs C: scene 1: 0.74 vs 0.75, scene 2: 0.88 vs
+1.01, scene 3: 0.96 vs 0.95, scene 4: 0.94 vs 0.88. Level, within the
 noise. This removes the AOT's small deficit on the game. It doesn't make
 the game faster, because Wren's own code is about 0.2 ms of a frame.
