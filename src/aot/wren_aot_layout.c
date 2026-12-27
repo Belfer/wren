@@ -46,6 +46,11 @@ void aotWriteLayoutCheck(AotBuffer* out, const char* platform,
     "    offsetof(ObjFiber, frameCapacity) == %u &&\n"
     "    offsetof(WrenVM, aotDirectDepth) == %u &&\n"
     "    offsetof(WrenVM, aotStats) + offsetof(WrenAotStats, cachedCalls) == %u &&\n"
+    "    offsetof(WrenVM, aotStats) + offsetof(WrenAotStats, variantCalls) == %u &&\n"
+    "    offsetof(ObjFn, aotVariantOff) == %u && sizeof(((ObjFn*)0)->aotVariantOff) == 1 &&\n"
+    "    WREN_AOT_VARIANT_MAX_DEPTH == %d &&\n"
+    "    offsetof(WrenVM, aotStats) + offsetof(WrenAotStats, inlineCalls) == %u &&\n"
+    "    sizeof(WrenAotFunction) == %u &&\n"
     "    sizeof(((ObjFn*)0)->aotAccessor) == 1 && sizeof(((ObjFn*)0)->maxSlots) == 4 &&\n"
     "    sizeof(((ObjFiber*)0)->stackCapacity) == 4 &&\n"
     "    sizeof(((ObjFiber*)0)->frameCapacity) == 4 &&\n"
@@ -75,6 +80,9 @@ void aotWriteLayoutCheck(AotBuffer* out, const char* platform,
     (unsigned)OFF_OBJ_CLASS, (unsigned)OFF_FIBER_STACK,
     (unsigned)OFF_FIBER_STACKCAPACITY, (unsigned)OFF_FIBER_FRAMECAPACITY,
     (unsigned)OFF_VM_AOTDIRECTDEPTH, (unsigned)OFF_VM_CACHEDCALLS,
+    (unsigned)OFF_VM_VARIANTCALLS, (unsigned)OFF_FN_AOTVARIANTOFF,
+    WREN_AOT_VARIANT_MAX_DEPTH,
+    (unsigned)OFF_VM_INLINECALLS, (unsigned)SIZE_AOTFN,
     WREN_AOT_MAX_DIRECT_DEPTH,
     (unsigned)OFF_MODULE_VARIABLES, (unsigned)OFF_UPVALUE_VALUE,
     (unsigned)OFF_INSTANCE_FIELDS, (unsigned)OFF_VM_DEBUGLINEHOOK,

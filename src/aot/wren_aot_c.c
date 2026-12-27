@@ -536,16 +536,28 @@ static void emitConditionalJump(Emitter* e, int index)
 
 // Guarded inlining (milestone 9e) ---------------------------------------------
 
-#define MAX_INLINE_CANDIDATES 2
-
-static const char* calledName(const Emitter* e, const WirInst* inst)
+int aotInlineCandidates(const AotCModule* module, int self,
+                        const WirFunction* function, const WirInst* call,
+                        int* candidates)
 {
-  const AotCModule* module = e->options->module;
-  if (module == NULL || module->vm == NULL) return NULL;
-  const uint8_t* code = e->function->fn->code.data;
-  int symbol = (code[inst->operand] << 8) | code[inst->operand + 1];
-  if (symbol < 0 || symbol >= module->vm->methodNames.count) return NULL;
-  return module->vm->methodNames.data[symbol]->value;
+  if (module == NULL || module->vm == NULL || !call->useCache) return 0;
+  if (call->op != WIR_CALL) return 0;
+  if (call->numOp != WIR_NUM_NONE || call->quickOp != WIR_QUICK_NONE) return 0;
+  const uint8_t* code = function->fn->code.data;
+  int symbol = (code[call->operand] << 8) | code[call->operand + 1];
+  if (symbol < 0 || symbol >= module->vm->methodNames.count) return 0;
+  const char* name = module->vm->methodNames.data[symbol]->value;
+
+  int count = 0;
+  for (int j = 0; j < module->count && count < AOT_MAX_INLINE_CANDIDATES; j++)
+  {
+    if (j == self || !module->inlinable[j] || module->names[j] == NULL) continue;
+    const ObjFn* fn = module->functions[j].fn;
+    if (fn->debug == NULL || fn->debug->name == NULL) continue;
+    if (strcmp(fn->debug->name, name) != 0) continue;
+    candidates[count++] = j;
+  }
+  return count;
 }
 
 // Whether instruction [index] of this function is a place an inline copy of
@@ -719,21 +731,9 @@ static void emitInlineBody(Emitter* e, const WirInst* call,
 static bool emitInlineCandidates(Emitter* e, const WirInst* call)
 {
   const AotCModule* module = e->options->module;
-  if (module == NULL || !call->useCache) return false;
-  if (call->numOp != WIR_NUM_NONE || call->quickOp != WIR_QUICK_NONE) return false;
-  const char* name = calledName(e, call);
-  if (name == NULL) return false;
-
-  int candidates[MAX_INLINE_CANDIDATES];
-  int count = 0;
-  for (int j = 0; j < module->count && count < MAX_INLINE_CANDIDATES; j++)
-  {
-    if (j == e->options->self || !module->inlinable[j] || module->names[j] == NULL) continue;
-    const ObjFn* fn = module->functions[j].fn;
-    if (fn->debug == NULL || fn->debug->name == NULL) continue;
-    if (strcmp(fn->debug->name, name) != 0) continue;
-    candidates[count++] = j;
-  }
+  int candidates[AOT_MAX_INLINE_CANDIDATES];
+  int count = aotInlineCandidates(module, e->options->self, e->function, call,
+                                  candidates);
   if (count == 0) return false;
 
   int b = call->base;

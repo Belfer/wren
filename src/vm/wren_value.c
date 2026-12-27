@@ -265,6 +265,7 @@ ObjFn* wrenNewFunction(WrenVM* vm, ObjModule* module, int maxSlots)
 #if WREN_AOT
   fn->aot = NULL;
   fn->aotAccessor = 0;
+  fn->aotVariantOff = 0;
   fn->aotCache = NULL;
   fn->aotCacheCount = 0;
 #endif

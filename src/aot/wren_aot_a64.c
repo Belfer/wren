@@ -104,6 +104,10 @@ typedef struct
   uint32_t epilogue;        // Returns W0.
   uint32_t errorExit;       // Returns WREN_AOT_ERROR.
 
+  // In an inline body: whether X10 still holds the callee's fn (until the
+  // body's first call; nothing else in a body uses X10).
+  bool calleeFnLive;
+
   const char* error;
 } A64;
 
@@ -256,6 +260,9 @@ static const MemOp LDRB  = { 0x39400000u, 0x38400000u, 0x38606800u, 1 };
 static const MemOp LDRH  = { 0x79400000u, 0x78400000u, 0x78606800u, 2 };
 static const MemOp LDRSW = { 0xB9800000u, 0xB8800000u, 0xB8A06800u, 4 };
 static const MemOp STRW  = { 0xB9000000u, 0xB8000000u, 0xB8206800u, 4 };
+static const MemOp STRB  = { 0x39000000u, 0x38000000u, 0x38206800u, 1 };
+static const MemOp LDRD  = { 0xFD400000u, 0xFC400000u, 0xFC606800u, 8 };   // D registers
+static const MemOp STRD  = { 0xFD000000u, 0xFC000000u, 0xFC206800u, 8 };
 
 // rt <-> [rn + offset], for any 32-bit [offset]. rn must not be X17.
 static void mem(A64* a, const MemOp* op, int rt, int rn, int64_t offset)
@@ -511,7 +518,8 @@ typedef enum
   ARG_CODE_U16,    // The big-endian u16 at code + value.
   ARG_MODULE,      // fn->module.
   ARG_CALL_CACHE,  // &fn->aotCache[value].
-  ARG_LAST_MODULE  // vm->lastModule.
+  ARG_LAST_MODULE, // vm->lastModule.
+  ARG_CACHE_CLOSURE // fn->aotCache[value].closure.
 } ArgKind;
 
 typedef struct
@@ -549,6 +557,10 @@ static void loadArg(A64* a, int rd, Arg arg)
       addImm(a, rd, rd, (int64_t)arg.value * (int64_t)SIZE_CALL_CACHE);
       break;
     case ARG_LAST_MODULE: load(a, rd, VM, OFF_VM_LASTMODULE); break;
+    case ARG_CACHE_CLOSURE:
+      load(a, rd, FN, OFF_FN_AOTCACHE);
+      load(a, rd, rd, arg.value * (int64_t)SIZE_CALL_CACHE + OFF_CACHE_CLOSURE);
+      break;
   }
 }
 
@@ -881,6 +893,415 @@ static uint32_t emitCachedCall(A64* a, const WirInst* inst)
   return done;
 }
 
+// `!` on a Bool in slot [slot], inline: TRUE_VAL and FALSE_VAL are
+// consecutive, so their sum minus one gives the other. Returns a branch taken
+// when the value isn't a Bool (the caller handles that), or 0 if the type
+// analysis proved it is one.
+static uint32_t emitBoolNot(A64* a, int slot, bool knownBool)
+{
+  uint32_t notBool = 0;
+  loadSlot(a, X0, slot);
+  if (!knownBool)
+  {
+    movImm(a, X1, VAL_FALSE);
+    alu(a, 0xCB, X1, X0, X1);   // SUB
+    cmpImm12(a, X1, 1);
+    notBool = bcond(a, COND_HI);
+  }
+  movImm(a, X1, VAL_FALSE + VAL_TRUE);
+  alu(a, 0xCB, X0, X1, X0);     // SUB
+  storeSlot(a, slot, X0);
+  return notBool;
+}
+
+// Guarded inlining (milestone 9f) ----------------------------------------------------------
+//
+// As in the x64 backend: at a call site whose cache holds one of the module's
+// small methods, its body runs here on the caller's stack, known by its
+// record in the module's table; anything the inline code doesn't do bails,
+// pushing the callee's frame at that instruction.
+
+typedef struct
+{
+  uint32_t position;
+  int target;   // Callee bytecode offset, or -1 once patched.
+} InlineJump;
+
+typedef struct
+{
+  InlineJump* jumps;
+  int count;
+  int capacity;
+} InlineJumps;
+
+static void inlineJump(InlineJumps* list, uint32_t position, int target)
+{
+  if (list->count == list->capacity)
+  {
+    list->capacity = list->capacity == 0 ? 16 : list->capacity * 2;
+    list->jumps = (InlineJump*)realloc(list->jumps, sizeof(InlineJump) * list->capacity);
+  }
+  list->jumps[list->count].position = position;
+  list->jumps[list->count].target = target;
+  list->count++;
+}
+
+// Branches to where the call's result is ready, after its generic code.
+typedef struct
+{
+  uint32_t* positions;
+  int count;
+  int capacity;
+} InlineReturns;
+
+static void inlineReturn(InlineReturns* list, uint32_t position)
+{
+  if (list->count == list->capacity)
+  {
+    list->capacity = list->capacity == 0 ? 16 : list->capacity * 2;
+    list->positions = (uint32_t*)realloc(list->positions, sizeof(uint32_t) * list->capacity);
+  }
+  list->positions[list->count++] = position;
+}
+
+static void emitInlineBail(A64* a, const WirInst* call, const WirInst* inst,
+                           InlineReturns* returns)
+{
+  a->calleeFnLive = false;
+  saveIp(a, call->next);
+  Arg args[6] = {
+    VM_ARG, FIBER_ARG, arg(ARG_CACHE_CLOSURE, call->site),
+    arg(ARG_SLOT_ADDR, call->base), arg(ARG_IMM, inst->offset),
+    arg(ARG_IMM, inst->depth)
+  };
+  callHelper(a, "wrenAotInlineBailCall", args, 6);
+  returnIfStatus(a);
+  reloadFrame(a);
+  debugCheck(a);
+  inlineReturn(returns, b(a));
+}
+
+// rd = the callee's bytecode, at run time (binding a method patches it).
+static void loadCalleeCode(A64* a, const WirInst* call, int rd)
+{
+  if (a->calleeFnLive)
+  {
+    load(a, rd, X10, OFF_FN_CODE);
+    return;
+  }
+  load(a, rd, FN, OFF_FN_AOTCACHE);
+  load(a, rd, rd, (int64_t)call->site * (int64_t)SIZE_CALL_CACHE + OFF_CACHE_CLOSURE);
+  load(a, rd, rd, OFF_CLOSURE_FN);
+  load(a, rd, rd, OFF_FN_CODE);
+}
+
+// The body of [callee] inline for [call], on the caller's slots from
+// call->base. Everything is boxed and every operand tested.
+static void emitInlineBody(A64* a, const WirInst* call, const WirFunction* callee,
+                           InlineReturns* returns)
+{
+  int base0 = call->base;
+  InlineJumps jumps = { NULL, 0, 0 };
+
+  for (int i = 0; i < callee->count; i++)
+  {
+    const WirInst* inst = &callee->insts[i];
+    for (int k = 0; k < jumps.count; k++)
+    {
+      if (jumps.jumps[k].target == inst->offset)
+      {
+        patchHere(a, jumps.jumps[k].position);
+        jumps.jumps[k].target = -1;
+      }
+    }
+
+    switch (inst->op)
+    {
+      case WIR_CONSTANT:
+      {
+        Value constant = callee->fn->constants.data[inst->index];
+        if (IS_OBJ(constant))
+        {
+          // An object only exists at run time: the callee's constants.
+          if (a->calleeFnLive)
+          {
+            load(a, X0, X10, OFF_FN_CONSTANTS);
+          }
+          else
+          {
+            load(a, X0, FN, OFF_FN_AOTCACHE);
+            load(a, X0, X0, (int64_t)call->site * (int64_t)SIZE_CALL_CACHE + OFF_CACHE_CLOSURE);
+            load(a, X0, X0, OFF_CLOSURE_FN);
+            load(a, X0, X0, OFF_FN_CONSTANTS);
+          }
+          load(a, X0, X0, (int64_t)inst->index * 8);
+        }
+        else
+        {
+          movImm(a, X0, (uint64_t)constant);
+        }
+        storeSlot(a, base0 + inst->dst, X0);
+        break;
+      }
+
+      case WIR_NULL:
+      case WIR_FALSE:
+      case WIR_TRUE:
+        movImm(a, X0, inst->op == WIR_NULL ? VAL_NULL
+                    : inst->op == WIR_FALSE ? VAL_FALSE : VAL_TRUE);
+        storeSlot(a, base0 + inst->dst, X0);
+        break;
+
+      case WIR_MOVE:
+        loadSlot(a, X0, base0 + inst->src);
+        storeSlot(a, base0 + inst->dst, X0);
+        break;
+
+      case WIR_LOAD_FIELD:
+      case WIR_STORE_FIELD:
+        loadCalleeCode(a, call, X1);
+        mem(a, &LDRB, X1, X1, inst->operand);
+        loadSlot(a, X2, base0);
+        maskObject(a, X2);
+        addImm(a, X2, X2, OFF_INSTANCE_FIELDS);
+        if (inst->op == WIR_LOAD_FIELD)
+        {
+          loadIndexed(a, X0, X2, X1);
+          storeSlot(a, base0 + inst->dst, X0);
+        }
+        else
+        {
+          loadSlot(a, X0, base0 + inst->src);
+          storeIndexed(a, X2, X1, X0);
+        }
+        break;
+
+      case WIR_LOAD_MODULE_VAR:
+      case WIR_STORE_MODULE_VAR:
+        // The callee is in this function's module.
+        loadCalleeCode(a, call, X1);
+        loadU16BigEndian(a, X1, X1, inst->operand);
+        load(a, X2, FN, OFF_FN_MODULE);
+        load(a, X2, X2, OFF_MODULE_VARIABLES);
+        if (inst->op == WIR_LOAD_MODULE_VAR)
+        {
+          loadIndexed(a, X0, X2, X1);
+          storeSlot(a, base0 + inst->dst, X0);
+        }
+        else
+        {
+          loadSlot(a, X0, base0 + inst->src);
+          storeIndexed(a, X2, X1, X0);
+        }
+        break;
+
+      case WIR_JUMP:
+        inlineJump(&jumps, b(a), inst->target);
+        break;
+
+      case WIR_JUMP_IF_FALSY:
+      case WIR_JUMP_IF_TRUTHY:
+        loadSlot(a, X0, base0 + inst->src);
+        eorImm(a, X0, X0, VAL_QNAN);
+        addImm(a, X0, X0, -1);
+        cmpImm12(a, X0, 1);
+        inlineJump(&jumps, bcond(a, inst->op == WIR_JUMP_IF_FALSY ? COND_LS : COND_HI),
+                   inst->target);
+        break;
+
+      case WIR_CALL:
+      {
+        int base = base0 + inst->base;
+        bool simple = inst->numOp >= WIR_NUM_ADD && inst->numOp <= WIR_NUM_NE &&
+                      inst->numOp != WIR_NUM_MOD;
+        if (simple && inst->argc == 2)
+        {
+          movImm(a, QNAN_REG, VAL_QNAN);
+          loadSlot(a, X0, base);
+          loadSlot(a, X1, base + 1);
+          uint32_t notNum1 = branchUnlessNum(a, X0);
+          uint32_t notNum2 = branchUnlessNum(a, X1);
+          fmovToD(a, D0, X0);
+          fmovToD(a, D1, X1);
+          if (inst->fusedBranch)
+          {
+            const WirInst* jump = inst + 1;
+            int cond = numCondition(inst->numOp);
+            fcmp(a, D0, D1);
+            inlineJump(&jumps, bcond(a, jump->op == WIR_JUMP_IF_TRUTHY ? cond : invert(cond)),
+                       jump->target);
+            inlineJump(&jumps, b(a), inst[2].offset);
+          }
+          else
+          {
+            switch (inst->numOp)
+            {
+              case WIR_NUM_ADD: fop(a, 0x1E602800u, D0, D0, D1); break;
+              case WIR_NUM_SUB: fop(a, 0x1E603800u, D0, D0, D1); break;
+              case WIR_NUM_MUL: fop(a, 0x1E600800u, D0, D0, D1); break;
+              case WIR_NUM_DIV: fop(a, 0x1E601800u, D0, D0, D1); break;
+              default: break;
+            }
+            if (inst->numOp <= WIR_NUM_DIV)
+            {
+              fmovFromD(a, X0, D0);
+            }
+            else
+            {
+              fcmp(a, D0, D1);
+              cset(a, X0, numCondition(inst->numOp));
+              movImm(a, X1, VAL_FALSE);
+              alu(a, 0x8B, X0, X0, X1);
+            }
+            storeSlot(a, base, X0);
+          }
+          uint32_t over = b(a);
+          patchHere(a, notNum1);
+          patchHere(a, notNum2);
+          emitInlineBail(a, call, inst, returns);
+          patchHere(a, over);
+          if (inst->fusedBranch) i++;   // The jump is done (both ways).
+        }
+        else if (inst->numOp == WIR_NUM_NEG)
+        {
+          movImm(a, QNAN_REG, VAL_QNAN);
+          loadSlot(a, X0, base);
+          uint32_t notNum = branchUnlessNum(a, X0);
+          eorImm(a, X0, X0, VAL_SIGN);
+          storeSlot(a, base, X0);
+          uint32_t over = b(a);
+          patchHere(a, notNum);
+          emitInlineBail(a, call, inst, returns);
+          patchHere(a, over);
+        }
+        else if (inst->quickOp != WIR_QUICK_NONE)
+        {
+          uint32_t boolDone = 0;
+          if (inst->quickOp == WIR_QUICK_NOT)
+          {
+            uint32_t notBool = emitBoolNot(a, base, false);
+            boolDone = b(a);
+            patchHere(a, notBool);
+          }
+          a->calleeFnLive = false;
+          Arg quickArgs[2] = { VM_ARG, arg(ARG_SLOT_ADDR, base) };
+          callHelper(a, wirQuickHelper(inst->quickOp), quickArgs, 2);
+          movImm(a, X1, VAL_UNDEFINED);
+          cmpReg(a, X0, X1);
+          uint32_t miss = bcond(a, COND_EQ);
+          storeSlot(a, base, X0);
+          uint32_t over = b(a);
+          patchHere(a, miss);
+          emitInlineBail(a, call, inst, returns);
+          patchHere(a, over);
+          if (boolDone) patchHere(a, boolDone);
+        }
+        else
+        {
+          emitInlineBail(a, call, inst, returns);
+        }
+        break;
+      }
+
+      case WIR_SUPER:
+        emitInlineBail(a, call, inst, returns);
+        break;
+
+      case WIR_RETURN:
+        if (inst->src != 0)
+        {
+          loadSlot(a, X0, base0 + inst->src);
+          storeSlot(a, base0, X0);
+        }
+        inlineReturn(returns, b(a));
+        break;
+
+      default:
+        break;
+    }
+  }
+
+  for (int k = 0; k < jumps.count; k++)
+  {
+    if (jumps.jumps[k].target >= 0) a->error = "inline: jump past the end of the body";
+  }
+  free(jumps.jumps);
+}
+
+static bool emitInlineCandidates(A64* a, const WirInst* call, InlineReturns* returns)
+{
+  const AotMachineOptions* options = a->options;
+  const AotCModule* module = options->module;
+  int candidates[AOT_MAX_INLINE_CANDIDATES];
+  int count = aotInlineCandidates(module, options->self, a->function, call, candidates);
+  if (count == 0) return false;
+
+  uint32_t miss[8];
+  int misses = 0;
+
+  // Not while the line hook is on.
+  mem(a, &LDRB, X0, VM, OFF_VM_DEBUGLINEHOOK);
+  miss[misses++] = cbnz32(a, X0);
+
+  // X0 = the receiver's Obj, if it is one.
+  loadSlot(a, X0, call->base);
+  movImm(a, X1, VAL_QNAN | VAL_SIGN);
+  alu(a, 0x8A, X2, X0, X1);                                   // AND
+  cmpReg(a, X2, X1);
+  miss[misses++] = bcond(a, COND_NE);
+  maskObject(a, X0);
+
+  // Its class is the cache's, and the cache holds a closure (X9, fn X10).
+  load(a, X1, FN, OFF_FN_AOTCACHE);
+  addImm(a, X1, X1, (int64_t)call->site * (int64_t)SIZE_CALL_CACHE);
+  load(a, X2, X0, OFF_OBJ_CLASS);
+  load(a, X3, X1, 0);
+  cmpReg(a, X2, X3);
+  miss[misses++] = bcond(a, COND_NE);
+  load(a, X9, X1, OFF_CACHE_CLOSURE);
+  miss[misses++] = cbz64(a, X9);
+  load(a, X10, X9, OFF_CLOSURE_FN);
+
+  // Room for the frame a bail would push.
+  mem(a, &LDRSW, X4, FIBER, OFF_FIBER_NUMFRAMES);
+  mem(a, &LDRSW, X5, FIBER, OFF_FIBER_FRAMECAPACITY);
+  cmpReg(a, X4, X5);
+  miss[misses++] = bcond(a, COND_GE);
+  // In bytes: (S + base - stack) + maxSlots * 8 <= stackCapacity * 8.
+  addImm(a, X5, STACK, slotOffset(call->base));
+  load(a, X6, FIBER, OFF_FIBER_STACK);
+  alu(a, 0xCB, X5, X5, X6);                                   // SUB
+  mem(a, &LDRSW, X6, X10, OFF_FN_MAXSLOTS);
+  emit(a, 0x8B000C00u | ((uint32_t)X6 << 16) | ((uint32_t)X5 << 5) |
+          (uint32_t)X5);                                      // ADD X5, X5, X6, LSL #3
+  mem(a, &LDRSW, X6, FIBER, OFF_FIBER_STACKCAPACITY);
+  emit(a, 0xEB000C1Fu | ((uint32_t)X6 << 16) | ((uint32_t)X5 << 5)); // CMP X5, X6, LSL #3
+  miss[misses++] = bcond(a, COND_GT);
+
+  // Which candidate, by its record.
+  load(a, X11, X10, OFF_FN_AOT);
+  load(a, X12, FN, OFF_FN_AOT);
+  uint32_t found[AOT_MAX_INLINE_CANDIDATES];
+  for (int c = 0; c < count; c++)
+  {
+    addImm(a, X0, X12, (int64_t)(candidates[c] - options->self) * (int64_t)SIZE_AOTFN);
+    cmpReg(a, X11, X0);
+    found[c] = bcond(a, COND_EQ);
+  }
+  miss[misses++] = b(a);
+
+  for (int c = 0; c < count; c++)
+  {
+    patchHere(a, found[c]);
+    addToDword(a, X0, VM, OFF_VM_INLINECALLS, 1);
+    a->calleeFnLive = true;   // X10, from the guard.
+    emitInlineBody(a, call, &module->functions[candidates[c]], returns);
+    a->calleeFnLive = false;
+  }
+  for (int i = 0; i < misses; i++) patchHere(a, miss[i]);
+  return true;
+}
+
 static void emitCall(A64* a, const WirInst* inst)
 {
   if (inst->op == WIR_CALL && knownObjectEquality(a, inst))
@@ -926,6 +1347,17 @@ static void emitCall(A64* a, const WirInst* inst)
     }
   }
   uint32_t quickDone = 0;
+  uint32_t boolDone = 0;
+  if (inst->op == WIR_CALL && inst->quickOp == WIR_QUICK_NOT)
+  {
+    WirKind kind = kindAt(a, inst, inst->base);
+    bool knownBool = a->options->types != NULL && kind != 0 &&
+                     (kind & ~WIR_KIND_BOOL) == 0;
+    uint32_t notBool = emitBoolNot(a, inst->base, knownBool);
+    if (knownBool) return;
+    boolDone = b(a);
+    patchHere(a, notBool);
+  }
   if (quick != NULL)
   {
     Arg quickArgs[2] = { VM_ARG, arg(ARG_SLOT_ADDR, inst->base) };
@@ -937,6 +1369,10 @@ static void emitCall(A64* a, const WirInst* inst)
     quickDone = b(a);
     patchHere(a, miss);
   }
+
+  // A small method of the module inline, ahead of the call.
+  InlineReturns inlineReturns = { NULL, 0, 0 };
+  if (quick == NULL && !fast) emitInlineCandidates(a, inst, &inlineReturns);
 
   saveIp(a, inst->next);
   syncStack(a, inst->depth);
@@ -957,6 +1393,37 @@ static void emitCall(A64* a, const WirInst* inst)
 
   if (fast && done) patchHere(a, done);
   if (quickDone) patchHere(a, quickDone);
+  if (boolDone) patchHere(a, boolDone);
+  for (int i = 0; i < inlineReturns.count; i++) patchHere(a, inlineReturns.positions[i]);
+  free(inlineReturns.positions);
+}
+
+// Returns S[src] from the frame. The common case inline: a frame that is not
+// the fiber's last, with no open upvalue at or above S. Anything else goes to
+// wrenAotReturn.
+static void emitReturn(A64* a, int src)
+{
+  load(a, X0, FIBER, OFF_FIBER_OPENUPVALUES);
+  uint32_t noUpvalues = cbz64(a, X0);
+  load(a, X0, X0, OFF_UPVALUE_VALUE);
+  cmpReg(a, X0, STACK);
+  uint32_t slowUpvalue = bcond(a, COND_HS);
+  patchHere(a, noUpvalues);
+  mem(a, &LDRSW, X1, FIBER, OFF_FIBER_NUMFRAMES);
+  cmpImm12(a, X1, 2);
+  uint32_t slowLast = bcond(a, COND_LT);
+  addImm(a, X1, X1, -1);
+  mem(a, &STRW, X1, FIBER, OFF_FIBER_NUMFRAMES);
+  loadSlot(a, X0, src);
+  storeSlot(a, 0, X0);
+  syncStack(a, 1);
+  movImm(a, X0, WREN_AOT_RETURN);
+  bTo(a, a->epilogue);
+  patchHere(a, slowUpvalue);
+  patchHere(a, slowLast);
+  Arg args[3] = { VM_ARG, FIBER_ARG, arg(ARG_SLOT, src) };
+  callHelper(a, "wrenAotReturn", args, 3);
+  bTo(a, a->epilogue);
 }
 
 static void emitInst(A64* a, const WirInst* inst)
@@ -1077,32 +1544,8 @@ static void emitInst(A64* a, const WirInst* inst)
     }
 
     case WIR_RETURN:
-    {
-      // The common case inline: a frame that is not the fiber's last, with
-      // no open upvalue at or above S. Anything else goes to wrenAotReturn.
-      load(a, X0, FIBER, OFF_FIBER_OPENUPVALUES);
-      uint32_t noUpvalues = cbz64(a, X0);
-      load(a, X0, X0, OFF_UPVALUE_VALUE);
-      cmpReg(a, X0, STACK);
-      uint32_t slowUpvalue = bcond(a, COND_HS);
-      patchHere(a, noUpvalues);
-      mem(a, &LDRSW, X1, FIBER, OFF_FIBER_NUMFRAMES);
-      cmpImm12(a, X1, 2);
-      uint32_t slowLast = bcond(a, COND_LT);
-      addImm(a, X1, X1, -1);
-      mem(a, &STRW, X1, FIBER, OFF_FIBER_NUMFRAMES);
-      loadSlot(a, X0, inst->src);
-      storeSlot(a, 0, X0);
-      syncStack(a, 1);
-      movImm(a, X0, WREN_AOT_RETURN);
-      bTo(a, a->epilogue);
-      patchHere(a, slowUpvalue);
-      patchHere(a, slowLast);
-      Arg args[3] = { VM_ARG, FIBER_ARG, arg(ARG_SLOT, inst->src) };
-      callHelper(a, "wrenAotReturn", args, 3);
-      bTo(a, a->epilogue);
+      emitReturn(a, inst->src);
       break;
-    }
 
     case WIR_CONSTRUCT:
     {
@@ -1389,8 +1832,9 @@ static void finishEntry(AotBytes* eh, size_t start)
   aotBytesPatchU32(eh, start, (uint32_t)(eh->length - start - 4));
 }
 
-static void emitEhFrame(A64* a, const Prolog* prolog, uint32_t start,
-                        uint32_t end)
+// The CIE, once per object, then the start of an FDE for the function at
+// [start, end); returns the FDE's offset for finishEntry.
+static size_t beginFde(A64* a, uint32_t start, uint32_t end)
 {
   AotBytes* eh = &a->object->sections[AOT_SECTION_EH_FRAME].bytes;
 
@@ -1418,6 +1862,14 @@ static void emitEhFrame(A64* a, const Prolog* prolog, uint32_t start,
   aotBytesU32(eh, start);                   // PC begin (addend: the offset).
   aotBytesU32(eh, end - start);             // PC range.
   uleb(eh, 0);                              // No augmentation data.
+  return fde;
+}
+
+static void emitEhFrame(A64* a, const Prolog* prolog, uint32_t start,
+                        uint32_t end)
+{
+  AotBytes* eh = &a->object->sections[AOT_SECTION_EH_FRAME].bytes;
+  size_t fde = beginFde(a, start, end);
 
   uint32_t at = 0;
   advanceTo(eh, &at, prolog->prolog[0]);
@@ -1452,6 +1904,296 @@ static void emitEhFrame(A64* a, const Prolog* prolog, uint32_t start,
   finishEntry(eh, fde);
 }
 
+// Unboxed variants (milestone 9f) ---------------------------------------------------------
+//
+// As in the x64 backend: the variant is a local function ahead of the generic
+// entry, with its slots as doubles in its own frame, and a convention of its
+// own used only by the guard and by itself:
+//
+//   X1   the address of the caller's slots: argument a is at [X1 + 8a]
+//   X2   the recursion depth
+//   W0   on return: 0 with the result in D0, or 1 if the variant gave up
+//
+// Its frame: X29 and X30, then a slot per WIR slot, then the depth. It keeps
+// nothing in registers across a call, so it saves nothing else.
+
+static int64_t variantSlot(int slot) { return 16 + 8 * (int64_t)slot; }
+
+static int variantHelperOp(WirNumOp op)
+{
+  switch (op)
+  {
+    case WIR_NUM_MOD: return WREN_AOT_NUM_MOD;
+    case WIR_NUM_AND: return WREN_AOT_NUM_AND;
+    case WIR_NUM_OR:  return WREN_AOT_NUM_OR;
+    case WIR_NUM_XOR: return WREN_AOT_NUM_XOR;
+    case WIR_NUM_SHL: return WREN_AOT_NUM_SHL;
+    case WIR_NUM_SHR: return WREN_AOT_NUM_SHR;
+    case WIR_NUM_NOT: return WREN_AOT_NUM_NOT;
+    default:          return -1;
+  }
+}
+
+// BL to a position already emitted.
+static void blTo(A64* a, uint32_t target)
+{
+  uint32_t position = here(a);
+  emit(a, 0x94000000u);
+  patchTo(a, position, target);
+}
+
+// Emits the variant of [a->function] as the local function [name]__v and
+// returns its start, or -1 if this backend can't (then there is no guard).
+static int64_t emitVariant(A64* a, const char* name, const WirVariant* v)
+{
+  const WirFunction* f = a->function;
+  const WirTypes* types = &v->types;
+  int slots = types->slots;
+
+  int64_t depthAt = variantSlot(slots);
+  int64_t size = (depthAt + 8 + 15) & ~(int64_t)15;
+  if (size >= 4096) return -1;
+
+  // Its own labels and fixups: the generic entry's come after.
+  A64 va = *a;
+  va.labels = (int*)malloc(sizeof(int) * (f->fn->code.count + 1));
+  for (int i = 0; i <= f->fn->code.count; i++) va.labels[i] = -1;
+  va.fixups = NULL;
+  va.fixupCount = 0;
+  va.fixupCapacity = 0;
+  va.error = NULL;
+
+  while (va.code->length % 16 != 0) emit(&va, 0xD4200000u);
+  uint32_t start = here(&va);
+  char vName[176];
+  snprintf(vName, sizeof(vName), "%s__v", name);
+  int symbol = aotObjectDefine(va.object, vName, AOT_SECTION_TEXT, start, false, true);
+
+  addImm(&va, SP, SP, -size);
+  uint32_t allocated = here(&va);
+  stp(&va, FP, LR, 0);
+  uint32_t saved = here(&va);
+  emit(&va, 0x910003FDu);                         // MOV X29, SP
+  uint32_t overEpilogue = b(&va);
+  uint32_t epilogue = here(&va);
+  ldp(&va, FP, LR, 0);
+  uint32_t restored = here(&va);
+  addImm(&va, SP, SP, size);
+  uint32_t freed = here(&va);
+  emit(&va, 0xD65F03C0u);                         // RET
+  uint32_t epilogueEnd = here(&va);
+  patchHere(&va, overEpilogue);
+
+  // Too deep for the native stack: give up.
+  cmpImm12(&va, X2, WREN_AOT_VARIANT_MAX_DEPTH);
+  uint32_t shallow = bcond(&va, COND_LE);
+  movImm(&va, X0, 1);
+  bTo(&va, epilogue);
+  patchHere(&va, shallow);
+  store(&va, SP, depthAt, X2);
+  for (int arg = 1; arg <= v->arity; arg++)
+  {
+    load(&va, X0, X1, 8 * arg);
+    store(&va, SP, variantSlot(arg), X0);
+  }
+
+  for (int i = 0; i < f->count; i++)
+  {
+    const WirInst* inst = &f->insts[i];
+    va.labels[inst->offset] = (int)here(&va);
+
+    bool live = false;
+    for (int s = 0; s < inst->depth && s < slots; s++)
+    {
+      if (wirKindOf(types, i, s) != 0) live = true;
+    }
+    if (!live) continue;
+
+    switch (inst->op)
+    {
+      case WIR_CONSTANT:
+        movImm(&va, X0, (uint64_t)f->fn->constants.data[inst->index]);
+        store(&va, SP, variantSlot(inst->dst), X0);
+        break;
+
+      case WIR_MOVE:
+        if (!v->isSelf[i * slots + inst->src])
+        {
+          load(&va, X0, SP, variantSlot(inst->src));
+          store(&va, SP, variantSlot(inst->dst), X0);
+        }
+        break;
+
+      case WIR_JUMP:
+      case WIR_JUMP_IF_TRUTHY:   // A Num is always truthy.
+        bLabel(&va, inst->target);
+        break;
+
+      case WIR_JUMP_IF_FALSY:    // ...and never falsy.
+        break;
+
+      case WIR_CALL:
+      {
+        int base = inst->base;
+        if (inst->numOp == WIR_NUM_NONE)
+        {
+          // A self call.
+          addImm(&va, X1, SP, variantSlot(base));
+          load(&va, X2, SP, depthAt);
+          addImm(&va, X2, X2, 1);
+          blTo(&va, start);
+          cbnz32Far(&va, X0, epilogue);                 // W0 is already 1.
+          mem(&va, &STRD, D0, SP, variantSlot(base));
+          break;
+        }
+        if (inst->fusedBranch)
+        {
+          const WirInst* jump = inst + 1;
+          int cond = numCondition(inst->numOp);
+          mem(&va, &LDRD, D0, SP, variantSlot(base));
+          mem(&va, &LDRD, D1, SP, variantSlot(base + 1));
+          fcmp(&va, D0, D1);
+          bcondLabel(&va, jump->op == WIR_JUMP_IF_TRUTHY ? cond : invert(cond),
+                     jump->target);
+          bLabel(&va, inst[2].offset);
+          i++;   // The jump is done.
+          break;
+        }
+        switch (inst->numOp)
+        {
+          case WIR_NUM_ADD: case WIR_NUM_SUB: case WIR_NUM_MUL: case WIR_NUM_DIV:
+          {
+            uint32_t op = inst->numOp == WIR_NUM_ADD ? 0x1E602800u
+                        : inst->numOp == WIR_NUM_SUB ? 0x1E603800u
+                        : inst->numOp == WIR_NUM_MUL ? 0x1E600800u : 0x1E601800u;
+            mem(&va, &LDRD, D0, SP, variantSlot(base));
+            mem(&va, &LDRD, D1, SP, variantSlot(base + 1));
+            fop(&va, op, D0, D0, D1);
+            mem(&va, &STRD, D0, SP, variantSlot(base));
+            break;
+          }
+          case WIR_NUM_NEG:
+            load(&va, X0, SP, variantSlot(base));
+            eorImm(&va, X0, X0, VAL_SIGN);
+            store(&va, SP, variantSlot(base), X0);
+            break;
+          default:
+            movImm(&va, X0, (uint64_t)variantHelperOp(inst->numOp));
+            load(&va, X1, SP, variantSlot(base));
+            load(&va, X2, SP, variantSlot(inst->argc == 2 ? base + 1 : base));
+            call(&va, "wrenAotVariantNumOp");
+            store(&va, SP, variantSlot(base), X0);
+            break;
+        }
+        break;
+      }
+
+      case WIR_RETURN:
+        mem(&va, &LDRD, D0, SP, variantSlot(inst->src));
+        movImm(&va, X0, 0);
+        bTo(&va, epilogue);
+        break;
+
+      default:
+        break;
+    }
+  }
+  movImm(&va, X0, 1);   // Not reached; give up if it is.
+  bTo(&va, epilogue);
+  uint32_t end = here(&va);
+
+  for (int i = 0; i < va.fixupCount && va.error == NULL; i++)
+  {
+    int target = va.labels[va.fixups[i].target];
+    if (target < 0) va.error = "variant: jump to an instruction with no code";
+    else patchTo(&va, va.fixups[i].position, (uint32_t)target);
+  }
+  free(va.labels);
+  free(va.fixups);
+  if (va.error != NULL)
+  {
+    a->error = va.error;
+    return -1;
+  }
+  aotObjectSetSize(va.object, symbol, end - start);
+
+  AotBytes* eh = &va.object->sections[AOT_SECTION_EH_FRAME].bytes;
+  size_t fde = beginFde(&va, start, end);
+  uint32_t at = 0;
+  advanceTo(eh, &at, allocated - start);
+  defCfaOffset(eh, (uint32_t)size);
+  advanceTo(eh, &at, saved - start);
+  savedAt(eh, FP, (uint32_t)size);
+  savedAt(eh, LR, (uint32_t)size - 8);
+  advanceTo(eh, &at, epilogue - start);
+  aotBytesByte(eh, DW_CFA_remember_state);
+  advanceTo(eh, &at, restored - start);
+  aotBytesByte(eh, (uint8_t)(DW_CFA_restore | FP));
+  aotBytesByte(eh, (uint8_t)(DW_CFA_restore | LR));
+  advanceTo(eh, &at, freed - start);
+  defCfaOffset(eh, 0);
+  advanceTo(eh, &at, epilogueEnd - start);
+  aotBytesByte(eh, DW_CFA_restore_state);
+  finishEntry(eh, fde);
+  return start;
+}
+
+// At a fresh call of the generic entry: if the guesses hold, the variant at
+// [variantStart] does the whole call; otherwise, or if it gave up, the
+// generic code runs from offset 0. A variant that gave up is not tried again
+// for this function (ObjFn.aotVariantOff).
+static void emitVariantGuard(A64* a, const WirVariant* v, uint32_t variantStart)
+{
+  const WirFunction* f = a->function;
+
+  mem(a, &LDRB, X0, FN, OFF_FN_AOTVARIANTOFF);
+  addFixup(a, cbnz32(a, X0), 0);
+
+  movImm(a, QNAN_REG, VAL_QNAN);
+  for (int arg = 1; arg <= v->arity; arg++)
+  {
+    loadSlot(a, X0, arg);
+    addFixup(a, branchUnlessNum(a, X0), 0);
+  }
+
+  // One check per method name the body calls on `this`.
+  const uint8_t* code = f->fn->code.data;
+  for (int i = 0; i < f->count; i++)
+  {
+    if (!v->selfCall[i]) continue;
+    int operand = f->insts[i].operand;
+    bool seen = false;
+    for (int j = 0; j < i; j++)
+    {
+      int other = f->insts[j].operand;
+      if (v->selfCall[j] && code[other] == code[operand] &&
+          code[other + 1] == code[operand + 1])
+      {
+        seen = true;
+      }
+    }
+    if (seen) continue;
+    Arg args[4] = { VM_ARG, arg(ARG_SLOT, 0), arg(ARG_CODE_U16, operand),
+                    arg(ARG_REG, FN) };
+    callHelper(a, "wrenAotIsSelfMethodCall", args, 4);
+    emit(a, 0x53001C00u);                         // UXTB W0, W0: a bool.
+    addFixup(a, cbz32(a, X0), 0);
+  }
+
+  movReg(a, X1, STACK);
+  movImm(a, X2, 0);
+  blTo(a, variantStart);
+  uint32_t gaveUp = cbnz32(a, X0);
+  addToDword(a, X1, VM, OFF_VM_VARIANTCALLS, 1);
+  mem(a, &STRD, D0, STACK, slotOffset(0));
+  emitReturn(a, 0);
+
+  patchHere(a, gaveUp);
+  movImm(a, X0, 1);
+  mem(a, &STRB, X0, FN, OFF_FN_AOTVARIANTOFF);
+  bLabel(a, 0);
+}
+
 bool aotEmitA64(AotObject* object, const char* name,
                 const WirFunction* function, const AotMachineOptions* options,
                 const char** error)
@@ -1476,6 +2218,16 @@ bool aotEmitA64(AotObject* object, const char* name,
   ObjFn* fn = function->fn;
   a.labels = (int*)malloc(sizeof(int) * (fn->code.count + 1));
   for (int i = 0; i <= fn->code.count; i++) a.labels[i] = -1;
+
+  // The variant first, so the entry's code is one range.
+  const WirVariant* variant = a.options->variant;
+  int64_t variantStart = variant != NULL ? emitVariant(&a, name, variant) : -1;
+  if (a.error != NULL)
+  {
+    free(a.labels);
+    *error = a.error;
+    return false;
+  }
 
   // BRK #0 between functions.
   while (a.code->length % 16 != 0) emit(&a, 0xD4200000u);
@@ -1516,15 +2268,34 @@ bool aotEmitA64(AotObject* object, const char* name,
   alu(&a, 0xCB, X0, X0, CODE);
   int* resumes = (int*)malloc(sizeof(int) * (function->count + 1));
   int resumeCount = 0;
+  // An inlinable function also needs an entry at each call, where an inline
+  // copy of it can bail to.
+  bool bailEntries = a.options->module != NULL &&
+                     a.options->module->inlinable[a.options->self];
   for (int i = 0; i < function->count; i++)
   {
-    if (function->insts[i].isResume) resumes[resumeCount++] = function->insts[i].offset;
+    const WirInst* inst = &function->insts[i];
+    if (inst->isResume ||
+        (bailEntries && (inst->op == WIR_CALL || inst->op == WIR_SUPER)))
+    {
+      resumes[resumeCount++] = inst->offset;
+    }
   }
   // A fresh call starts at offset 0: test that before the search.
   if (resumeCount > 0 && resumes[0] == 0)
   {
-    addFixup(&a, cbz32(&a, X0), 0);
-    emitDispatch(&a, resumes + 1, resumeCount - 1);
+    if (variantStart >= 0)
+    {
+      uint32_t toGuard = cbz32(&a, X0);
+      emitDispatch(&a, resumes + 1, resumeCount - 1);
+      patchHere(&a, toGuard);
+      emitVariantGuard(&a, variant, (uint32_t)variantStart);
+    }
+    else
+    {
+      addFixup(&a, cbz32(&a, X0), 0);
+      emitDispatch(&a, resumes + 1, resumeCount - 1);
+    }
   }
   else
   {

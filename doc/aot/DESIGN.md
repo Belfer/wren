@@ -1998,3 +1998,103 @@ alternating runs, interpreter vs C: scene 1: 0.74 vs 0.75, scene 2: 0.88 vs
 1.01, scene 3: 0.96 vs 0.95, scene 4: 0.94 vs 0.88. Level, within the
 noise. This removes the AOT's small deficit on the game. It doesn't make
 the game faster, because Wren's own code is about 0.2 ms of a frame.
+
+
+## 27. Milestone 9f: the speed-ups in the x64 and AArch64 backends
+
+Milestone 9 built its speed-ups in the C backend first. 9f brings them to the
+two machine-code backends, so a host without a C compiler at build time
+(or one that wants the AOT output to hide its scripts' source) gets the
+same kind of speed. Three steps, each tested on every runner:
+
+### What it does
+
+- **Type facts** (`d64c21cc`). The backends get the type analysis through
+  a new `AotMachineOptions` (types, variant, module). Operands proven to be
+  Nums aren't tested, and a Num operator whose operands all are has no call
+  path at all. `==` and `!=` on a receiver proven to be a Bool, Null, String
+  or Range call the new `wrenAotQuickEqual` or `wrenAotQuickNotEqual`; on a
+  receiver that may be one, those run first as quick helpers. Jumps on
+  values proven truthy or falsy need no test, and a Range's
+  `iteratorValue(_)` is a move. NaN tagging makes a Num's boxed form its
+  double, so "unboxed" here means only that the checks are gone; values
+  still live in the frame's slots, not in registers.
+- **Unboxed variants.** The variant (section 23) becomes a local function
+  ahead of the generic entry, with its slots as doubles in its own native
+  frame and a calling convention of its own, the same under every ABI:
+  the address of the caller's argument slots and the depth in scratch
+  registers (R8 and R9 on x64, X1 and X2 on AArch64), the result in XMM0 or
+  D0 and a "gave up" flag in EAX or W0. A self call is a direct call. `%` and
+  the bitwise operators go through one integer-only helper,
+  `wrenAotVariantNumOp`, so the System V test thunks and AArch64 need
+  nothing special. The guard at a fresh call checks a new `ObjFn` byte,
+  `aotVariantOff`, which is set the first time the variant gives up
+  (the C backend keeps its static flag), then the arguments, then
+  `wrenAotIsSelfMethodCall` once per method name. Each variant has its own
+  unwind info (Win64 `.pdata`/`.xdata`, DWARF `.eh_frame`).
+- **Guarded inlining.** As in C (section 24): at a call site whose cache
+  holds one of the module's small methods, the method's body runs on the
+  caller's stack. The guard knows the method by its record in the module's
+  table: the cached closure's `fn->aot` must be this function's own record
+  plus (j - self), so no function addresses are needed (the AArch64 object
+  writer has no relocation for them). Field and module variable indexes are
+  read from the callee's bytecode at run time, because binding a subclass's
+  method moves its field indexes past the superclass's fields. A bail calls
+  `wrenAotInlineBailCall`, and inlinable functions get dispatch entries at
+  their calls. `aotInlineCandidates` (shared with the C backend) picks the
+  candidates. Until the body's first call, the callee's `fn` stays in a
+  scratch register (R9, X10), so a field access is one load for the
+  bytecode rather than four.
+- `!` on a Bool is done inline (TRUE_VAL and FALSE_VAL are consecutive, so
+  the other is their sum minus the value), in plain code and inline bodies;
+  anything else still goes to `wrenAotQuickNot`.
+- `--no-unbox`, `--no-variants` and `--no-inline` now apply to every backend.
+
+### How it was tested
+
+- New test `test/aot/inline/subclass_fields.wren`: an inlined subclass
+  method reading and writing its own fields. The first x64 version read the
+  compile-time field indexes and failed `method_call`; the test suite had
+  no case for it.
+- Windows: 902 of 902 on the interpreter, C and x64 runners, Release and
+  Debug. GC stress: the eight known failures and the flaky
+  `call_wren_call_root` on every runner, plus intermittent crashes in a few
+  API tests (`call`, `call_calls_foreign`,
+  `reset_stack_after_foreign_construct`) that the interpreter runner shows
+  too, so they come from the VM's known GC-stress problems, not from 9f.
+- Linux (System V): 902 of 902 on the C and x64 runners.
+- AArch64 (cross-built, run under qemu): 902 of 902 on the C and a64
+  runners.
+
+### Speed
+
+Idle Linux machine, best of 5, ms. "x64 M8" is the x64 backend before 9f,
+"x64 step 1" after the type facts only.
+
+| benchmark     | interpreter | C   | x64 M8 | x64 step 1 | x64 now |
+|---------------|------------:|----:|-------:|-----------:|--------:|
+| fib           | 244         | 12  | 77     | 73         | 24      |
+| delta_blue    | 152         | 54  | 66     | 66         | 67      |
+| method_call   | 122         | 35  | 52     | 51         | 45      |
+| binary_trees  | 240         | 153 | 161    | 150        | 153     |
+| for           | 94          | 33  | 39     | 33         | 33      |
+| string_equals | 240         | 38  | 141    | 73         | 72      |
+| map_numeric   | 1201        | 934 | 1033   | 992        | 996     |
+| map_string    | 110         | 91  | 97     | 93         | 92      |
+
+The compute-six geometric mean on x64 rises from about 2.2x to about 3.1x
+the interpreter (C: 4.2x). The variants give the biggest step (`fib` 3x
+faster). Inlining saves little in machine code: a cached direct call there
+is already cheap (no C compiler to optimize across it, but no C call
+overhead either), and the inline body still works on boxed slots; it pays
+on `method_call` once `!` is inline and the callee's `fn` stays in a
+register, and not on `delta_blue`. The rest of the gap to C is the
+optimizer: gcc keeps values in registers across a whole loop body and
+folds the helpers, where these backends load and store a slot per
+instruction. Closing it would take a register allocator over the WIR
+between handover points, a larger job than 9f.
+
+AArch64 timings under qemu don't mean anything, so the a64 backend is
+checked for correctness here (the same code paths, the same tests), and its
+speed is left for real hardware.
+

@@ -24,6 +24,15 @@ typedef struct
   int count;
 } AotCModule;
 
+// The module's inlinable methods a call site's cache may hold: those whose
+// name is the one [call] calls (at most AOT_MAX_INLINE_CANDIDATES, never
+// function [self] itself). Writes their indexes to [candidates] and returns
+// how many; 0 for calls that aren't candidates for inlining at all.
+#define AOT_MAX_INLINE_CANDIDATES 2
+int aotInlineCandidates(const AotCModule* module, int self,
+                        const WirFunction* function, const WirInst* call,
+                        int* candidates);
+
 // What the machine-code backends (x64, a64) specialize with (milestone 9f).
 // Any field may be NULL, and so may the whole struct: then they emit the
 // plain milestone 8 code.

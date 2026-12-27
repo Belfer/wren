@@ -285,6 +285,10 @@ typedef struct
   // which wrenAotCall does without a frame. Set when the module attaches.
   uint8_t aotAccessor;
 
+  // Set once this function's unboxed variant has given up (too deep), so the
+  // machine-code backends don't try it again (milestone 9f).
+  uint8_t aotVariantOff;
+
   // One entry per call site (CODE_CALL_*, in bytecode order), for native
   // code to remember the class it last called a method on. Allocated when the
   // module attaches; NULL for a function with no native code.

@@ -1,3 +1,4 @@
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -367,6 +368,35 @@ Value wrenAotQuickIterate(WrenVM* vm, Value* args)
 Value wrenAotQuickIteratorValue(WrenVM* vm, Value* args)
 {
   return wrenAotQuickIteratorValueInline(vm, args);
+}
+
+bool wrenAotIsSelfMethodCall(WrenVM* vm, Value receiver, int symbol, ObjFn* fn)
+{
+  return wrenAotIsSelfMethod(vm, receiver, symbol, fn);
+}
+
+int wrenAotInlineBailCall(WrenVM* vm, ObjFiber* fiber, ObjClosure* closure,
+                          Value* stackStart, int ipOffset, int depth)
+{
+  return wrenAotInlineBail(vm, fiber, closure, stackStart, ipOffset, depth);
+}
+
+uint64_t wrenAotVariantNumOp(int op, uint64_t xBits, uint64_t yBits)
+{
+  double x = wrenDoubleFromBits(xBits);
+  double y = wrenDoubleFromBits(yBits);
+  double result = 0;
+  switch (op)
+  {
+    case WREN_AOT_NUM_MOD: result = fmod(x, y); break;
+    case WREN_AOT_NUM_AND: result = (double)((uint32_t)x & (uint32_t)y); break;
+    case WREN_AOT_NUM_OR:  result = (double)((uint32_t)x | (uint32_t)y); break;
+    case WREN_AOT_NUM_XOR: result = (double)((uint32_t)x ^ (uint32_t)y); break;
+    case WREN_AOT_NUM_SHL: result = (double)((uint32_t)x << (uint32_t)y); break;
+    case WREN_AOT_NUM_SHR: result = (double)((uint32_t)x >> (uint32_t)y); break;
+    case WREN_AOT_NUM_NOT: result = (double)(~(uint32_t)x); break;
+  }
+  return wrenDoubleToBits(result);
 }
 
 // Bool, Null, String and Range take == and != from Object, which compares with

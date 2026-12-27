@@ -342,7 +342,7 @@ static bool compileModule(const Options* options, const char* path,
     if (lowered[i].error == NULL)
     {
       entryNames[i] = cNames[i];
-      inlinable[i] = cBackend && !options->noInline &&
+      inlinable[i] = !options->noInline &&
                      wirInlinable(&lowered[i]) == NULL;
     }
   }

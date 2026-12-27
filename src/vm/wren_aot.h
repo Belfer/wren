@@ -475,6 +475,25 @@ static inline bool wrenAotIsSelfMethod(WrenVM* vm, Value receiver, int symbol,
   return method->type == METHOD_BLOCK && method->as.closure->fn == fn;
 }
 
+// For the machine-code backends' variants, which take integer arguments only
+// (so one calling convention fits every target): wrenAotIsSelfMethod, and the
+// Num operators they don't do inline, on the bits of the doubles, with the
+// same C conversions as the core primitives.
+bool wrenAotIsSelfMethodCall(WrenVM* vm, Value receiver, int symbol, ObjFn* fn);
+
+typedef enum
+{
+  WREN_AOT_NUM_MOD,
+  WREN_AOT_NUM_AND,
+  WREN_AOT_NUM_OR,
+  WREN_AOT_NUM_XOR,
+  WREN_AOT_NUM_SHL,
+  WREN_AOT_NUM_SHR,
+  WREN_AOT_NUM_NOT
+} WrenAotNumOp;
+
+uint64_t wrenAotVariantNumOp(int op, uint64_t x, uint64_t y);
+
 // Guarded inlining (milestone 9e): an inline call that reached something the
 // inline code doesn't do pushes the callee's frame as it is at that point
 // (bytecode offset [ipOffset], [depth] slots in use from [stackStart]) and
@@ -497,6 +516,10 @@ static inline int wrenAotInlineBail(WrenVM* vm, ObjFiber* fiber,
   vm->aotDirectDepth--;
   return status == WREN_AOT_RETURN ? WREN_AOT_CONTINUE : status;
 }
+
+// The same, for the machine-code backends.
+int wrenAotInlineBailCall(WrenVM* vm, ObjFiber* fiber, ObjClosure* closure,
+                          Value* stackStart, int ipOffset, int depth);
 
 #define WREN_AOT_CHECK_ERROR()                                                 \
     do { if (wrenHasError(fiber)) return WREN_AOT_ERROR; } while (false)
